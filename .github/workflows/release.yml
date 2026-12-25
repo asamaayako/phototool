@@ -78,8 +78,6 @@ jobs:
             os: macos-15
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -101,12 +99,8 @@ jobs:
           name="phototool-${{ matrix.target }}"
           root="dist/$name"
           mkdir -p "$root/bin" "$root/arw-focus" "$root/cp-dedup"
-          ext=""
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
-            ext=".exe"
-          fi
-          cp "target/${{ matrix.target }}/release/arw-focus$ext" "$root/bin/"
-          cp "target/${{ matrix.target }}/release/cp-dedup$ext" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/arw-focus" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/cp-dedup" "$root/bin/"
           cp pick.sh README.md LICENSE THIRD_PARTY_NOTICES.md "$root/"
           cp arw-focus/README.md arw-focus/LICENSE "$root/arw-focus/"
           cp cp-dedup/README.md cp-dedup/LICENSE "$root/cp-dedup/"
