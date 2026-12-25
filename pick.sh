@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 一键筛选：arw-focus 挑出 AF 对在眼睛上的 ARW，接 cp-dedup 去重拷进 picked/。
-# 用法：./pick.sh [ARW文件或目录...]
+# 一键筛选：arw-focus 挑出 AF 对在眼睛上的 ARW/CR2/CR3，接 cp-dedup 去重拷进 picked/。
+# 用法：./pick.sh [RAW文件或目录...]
 #   不带参数时自动找 /Volumes/*/DCIM（插卡直接跑）。
 set -euo pipefail
 
@@ -13,7 +13,7 @@ if [[ $# -eq 0 ]]; then
     candidates=(/Volumes/*/DCIM)
     if (( ${#candidates[@]} == 0 )); then
         echo "pick.sh: 没找到 /Volumes/*/DCIM，请把卡插上或手动传路径" >&2
-        echo "用法：./pick.sh [ARW文件或目录...]" >&2
+        echo "用法：./pick.sh [RAW文件或目录...]" >&2
         exit 2
     elif (( ${#candidates[@]} > 1 )); then
         echo "pick.sh: 找到多张卡，请手动指定其中一个：" >&2
@@ -48,7 +48,7 @@ mkdir -p "$ROOT/picked"
 echo "pick.sh: 输入 $*" >&2
 echo "pick.sh: 输出 $ROOT/picked" >&2
 
-# 每张入选的 ARW 后面，补一个同目录同名 JPG（存在才输出，不检查对焦）。
+# 每张入选的 RAW 后面，补一个同目录同名 JPG（存在才输出，不检查对焦）。
 with_jpg() {
     local f base jpg
     while IFS= read -r f || [[ -n "$f" ]]; do

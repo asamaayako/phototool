@@ -1,10 +1,10 @@
 # phototool
 
-Sony ARW 筛选与去重拷贝的命令行工具集（Cargo workspace）。
+Sony ARW / Canon CR2 / CR3 筛选与去重拷贝的命令行工具集（Cargo workspace）。
 
 ## 工具
 
-- [`arw-focus`](arw-focus/README.md) — 读取 ARW 对焦元数据与内嵌预览，判断 AF 对焦点是否落在人眼（瞳孔）上；stdout 输出通过筛选的文件路径。
+- [`arw-focus`](arw-focus/README.md) — 读取 ARW / CR2 / CR3 对焦元数据与内嵌预览，判断 AF 对焦点/合焦框是否落在人眼（瞳孔）上；stdout 输出通过筛选的文件路径。
 - [`cp-dedup`](cp-dedup/README.md) — 按目标目录内容去重拷贝：同名文件按大小、mtime、SHA-256 比较；相同跳过，不同则自动加序号保留两份。
 
 ## 下载
@@ -30,14 +30,14 @@ cargo build --release
 
 预编译包用 `./bin/arw-focus`、`./bin/cp-dedup`；从源码构建则用 `target/release/...`。两个工具的 `--help` 都写了完整选项、输入输出格式和退出码。
 
-### arw-focus：筛出对焦在眼睛上的 ARW
+### arw-focus：筛出对焦在眼睛上的 RAW
 
 ```bash
 # 递归筛选一个目录，细节走 stderr，stdout 只输出 PASS 的文件路径
 ./target/release/arw-focus ~/Pictures/2026-12 -v > picked.txt
 
 # 多个路径，或调严/放宽阈值（AF 点到眼睛的距离，单位是两眼间距的倍数）
-./target/release/arw-focus a.ARW photos/ --tol 0.12
+./target/release/arw-focus a.ARW b.CR2 photos/ --tol 0.12
 ```
 
 ### cp-dedup：去重拷贝
@@ -55,7 +55,7 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 ### 管道串起来
 
 ```bash
-# 从相机挂载目录筛选对焦在瞳孔上的 ARW，并去重拷贝到目标目录
+# 从相机挂载目录筛选对焦在瞳孔上的 RAW，并去重拷贝到目标目录
 ./target/release/arw-focus /Volumes/CAMERA/DCIM -v \
   | ./target/release/cp-dedup ./picked
 ```
@@ -66,10 +66,10 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 
 ```bash
 ./pick.sh            # 自动找 /Volumes/*/DCIM
-./pick.sh 路径...     # 或指定 ARW 文件 / 目录
+./pick.sh 路径...     # 或指定 .arw/.cr2/.cr3 文件 / 目录
 ```
 
-源码目录里会先自动构建；预编译包里直接用 `bin/` 里的二进制。结果去重拷进 `./picked/`；每张入选的 ARW 会顺带复制同目录同名的 JPG（若存在，只看名字，不参与筛选）。进度日志走 stderr，stdout 输出最终路径。
+源码目录里会先自动构建；预编译包里直接用 `bin/` 里的二进制。结果去重拷进 `./picked/`；每张入选的 RAW 会顺带复制同目录同名的 JPG（若存在，只看名字，不参与筛选）。进度日志走 stderr，stdout 输出最终路径。
 
 ## 协议
 
