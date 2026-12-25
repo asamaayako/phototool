@@ -21,18 +21,20 @@ use crate::tiff::{orient_norm, parse_arw};
 #[command(
     name = "arw-focus",
     version,
-    about = "筛选 AF 对焦点落在眼睛（瞳孔）上的 Sony ARW 原片，输出符合条件的文件路径"
+    about = "筛选 AF 对焦点落在眼睛（瞳孔）上的 Sony ARW 原片，输出符合条件的文件路径",
+    long_about = "筛选 AF 对焦点落在眼睛（瞳孔）上的 Sony ARW 原片，输出符合条件的文件路径。\n\n输入为 .arw 文件或目录（可多个；目录递归查找，扩展名不区分大小写）。stdout 每行输出一个 PASS 路径，日志和错误只走 stderr；筛选本身不写文件。",
+    after_help = "判定：读取 Sony ARW 的 FocusLocation (0x2027) 作为 AF 点，用内嵌 SCRFD 模型检测人脸和 5 个关键点；AF 点到最近眼睛的距离 <= 两眼间距 × --tol 即 PASS。无 FocusLocation、无内嵌预览或无可用人眼则 FAIL；多张脸时任意一只眼满足阈值即 PASS。\n\n示例：\n  arw-focus ~/Pictures/2026-12 > picked.txt\n  arw-focus a.ARW photos/ --tol 0.12 -v\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup ./picked\n\n退出码：0 正常（没有 PASS 也是 0）；1 路径不存在、单个文件处理失败或模型加载失败；2 参数错误。"
 )]
 struct Args {
     /// 输入 .arw 文件或文件夹（可多个；文件夹递归查找 .arw）
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<PathBuf>,
 
-    /// 判定阈值：AF 点到最近眼睛关键点的距离，单位为「两眼间距」的倍数
+    /// 判定阈值：AF 点到最近眼睛关键点的距离，单位为「两眼间距」的倍数（必须 > 0）
     #[arg(long, default_value_t = 0.18)]
     tol: f32,
 
-    /// SCRFD 人脸置信度阈值
+    /// SCRFD 人脸置信度阈值（0~1）
     #[arg(long, default_value_t = 0.5)]
     score: f32,
 

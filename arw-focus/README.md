@@ -19,7 +19,7 @@ cargo build --release
 ./target/release/arw-focus a.ARW photos/ --tol 0.12
 
 # 相机作为 U 盘挂载后直接筛选，并通过管道把选中的去重复制到目标目录
-./target/release/arw-focus /Volumes/CAMERA/DCIM -v | ./target/release/cp-dedup ~/Pictures/picked
+./target/release/arw-focus /Volumes/CAMERA/DCIM -v | ./target/release/cp-dedup ./picked
 ```
 
 | 选项 | 默认 | 说明 |
@@ -29,7 +29,7 @@ cargo build --release
 | `-v, --verbose` | off | 把每张图的判定细节打印到 stderr（stdout 仍只有路径） |
 | `--model <FILE>` | 内嵌 | 自定义 SCRFD ONNX 模型路径 |
 
-退出码：`0` 正常；`1` 有路径不存在或单个文件处理失败；`2` 参数错误或初始化失败。
+退出码：`0` 正常（没有 PASS 也是 0）；`1` 路径不存在、单个文件处理失败或模型加载失败；`2` 参数错误。
 
 ## 判定方式
 
@@ -64,3 +64,7 @@ cargo build --release
 - `src/tiff.rs` — ARW / TIFF / ExifIFD / Sony MakerNote 解析
 - `src/detect.rs` — SCRFD 预处理、推理、后处理、NMS
 - `models/det_10g.onnx` — 内嵌的 SCRFD 模型
+
+## 许可
+
+本 crate 的代码以 [MIT](LICENSE) 发布。内嵌的 `models/det_10g.onnx` 来自 InsightFace，仅限非商业学术研究使用，不受 MIT 覆盖；`arw-focus` 二进制同样包含该模型，不能用于商业产品或生产环境。详见 [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)。

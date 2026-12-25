@@ -1,2 +1,5 @@
 /target
 .DS_Store
+/picked/*
+!/picked/.gitkeep
+/sd-card-*/

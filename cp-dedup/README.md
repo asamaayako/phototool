@@ -19,7 +19,7 @@
 cargo build --release
 
 # 1) 管道模式：stdin 有数据（每行一个源路径），只需要给目标目录
-./target/release/arw-focus /Volumes/CAMERA/DCIM -v | ./target/release/cp-dedup ~/Pictures/picked
+./target/release/arw-focus /Volumes/CAMERA/DCIM -v | ./target/release/cp-dedup ./picked
 
 # 2) cp 模式：stdin 没有数据（终端或空输入）时，第一个起的参数是源，最后一个是目标目录
 ./target/release/cp-dedup a.ARW b.ARW ~/Pictures/picked
@@ -47,3 +47,7 @@ macOS 自带的 `cp -n` 只按「名字存在」跳过，不比内容；`cp -b` 
 ## 文件
 
 - `src/main.rs` — CLI、stdin/参数解析、去重与复制
+
+## 许可
+
+[MIT](LICENSE)

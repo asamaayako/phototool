@@ -18,7 +18,8 @@ use sha2::{Digest, Sha256};
     name = "cp-dedup",
     version,
     about = "把文件复制到目标目录；同名文件按大小、mtime、SHA-256 去重，冲突则加序号保留两份",
-    after_help = "示例：\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup ~/Pictures/picked\n  cp-dedup a.ARW b.ARW ~/Pictures/picked\n  cp-dedup -v a.ARW ~/Pictures/picked"
+    long_about = "把文件复制到目标目录，重名时按内容去重。\n\n输入方式：\n  - 管道模式：stdin 每行一个源文件路径（空行忽略），参数只给一个已存在的目标目录；\n  - 参数模式：stdin 是终端或为空时，最后一个参数是目标目录，前面是源文件。\n\n去重规则：目标同名文件与源的大小、mtime、SHA-256 全同则跳过；否则保留原文件，新文件改名为 name_1.ext、name_2.ext… 另存（带序号的候选文件也按同样规则比较）。目标目录必须已存在；复制保留源 mtime，先写隐藏临时文件再改名。\n\nstdout 每行输出源文件最终在目标目录中的路径；日志和错误走 stderr。",
+    after_help = "示例：\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup ~/Pictures/picked\n  cp-dedup a.ARW b.ARW ~/Pictures/picked\n  cp-dedup -v a.ARW ~/Pictures/picked\n\n退出码：0 全部成功（含跳过）；1 有源文件处理失败或目标目录不可用；2 参数/用法错误。"
 )]
 struct Args {
     /// 源文件（可多个）+ 目标目录；从 stdin 读源路径时只写目标目录
