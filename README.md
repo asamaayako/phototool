@@ -13,7 +13,7 @@ Sony ARW / Canon CR2 / CR3 筛选与去重拷贝的命令行工具集（Cargo wo
 
 注意：`arw-focus` 内嵌了仅限**非商业学术研究**使用的模型，不能用于商业产品或生产环境，详见[协议](#协议)。
 
-打 `v*` 标签会触发 `.github/workflows/release.yml` 构建并创建 Release；也可以在 Actions 页面手动触发，只生成可下载的构建产物。
+推送到 `main` 时，`.github/workflows/release.yml` 会比较两个 `Cargo.toml` 的版本号，只有版本变化才构建并创建 `v<版本号>` 的 Release（两个 crate 的版本必须一致）。也可以推与版本号一致的 `v*` 标签强制发版，或在 Actions 页面手动触发。
 
 ## 构建
 

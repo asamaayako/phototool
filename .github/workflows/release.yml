@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
@@ -10,15 +11,71 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Cargo.toml version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          read_version() {
+            sed -n 's/^version = "\(.*\)"$/\1/p' "$1" | head -n 1
+          }
+
+          arw_version="$(read_version arw-focus/Cargo.toml)"
+          dedup_version="$(read_version cp-dedup/Cargo.toml)"
+          if [[ -z "$arw_version" || -z "$dedup_version" ]]; then
+            echo "::error::Cargo.toml 中未找到版本号"
+            exit 1
+          fi
+          if [[ "$arw_version" != "$dedup_version" ]]; then
+            echo "::error::arw-focus ($arw_version) 和 cp-dedup ($dedup_version) 版本不一致"
+            exit 1
+          fi
+
+          version="$arw_version"
+          release=false
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::标签 $GITHUB_REF_NAME 与 Cargo.toml 版本 v$version 不一致"
+              exit 1
+            fi
+            release=true
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            release=true
+          else
+            previous_arw="$(git show HEAD^:arw-focus/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_dedup="$(git show HEAD^:cp-dedup/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            if [[ "$version" != "$previous_arw" || "$version" != "$previous_dedup" ]]; then
+              release=true
+            fi
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $version, release: $release"
+
   build:
     name: build (${{ matrix.target }})
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
     steps:
@@ -57,8 +114,8 @@ jobs:
 
   release:
     name: publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -81,14 +138,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="v$VERSION"
           files=(dist/*.tar.gz dist/SHA256SUMS)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
             gh release edit "$tag" --notes-file .github/RELEASE_NOTES.md
           else
-            gh release create "$tag" "${files[@]}" --verify-tag \
-              --notes-file .github/RELEASE_NOTES.md
+            gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" \
+              --title "$tag" --notes-file .github/RELEASE_NOTES.md
           fi
