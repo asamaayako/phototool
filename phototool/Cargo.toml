@@ -1,0 +1,18 @@
+[package]
+name = "phototool"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+description = "Native GUI launcher for the phototool workspace tools"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+arw-focus = { path = "../arw-focus" }
+cp-dedup = { path = "../cp-dedup" }
+photo-develop = { path = "../photo-develop" }
+photo-flow = { path = "../photo-flow" }
+photo-rate = { path = "../photo-rate" }
+photo-retouch = { path = "../photo-retouch" }
+photo-review = { path = "../photo-review" }

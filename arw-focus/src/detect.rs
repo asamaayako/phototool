@@ -62,8 +62,8 @@ impl Detector {
         let scale = MAX_SIDE / max_side;
         let gw = ((orig_w as f32 * scale).round() as usize).max(1);
         let gh = ((orig_h as f32 * scale).round() as usize).max(1);
-        let pad_w = (gw + 31) / 32 * 32;
-        let pad_h = (gh + 31) / 32 * 32;
+        let pad_w = gw.next_multiple_of(32);
+        let pad_h = gh.next_multiple_of(32);
 
         let resized = img
             .resize_exact(gw as u32, gh as u32, FilterType::Triangle)

@@ -18,7 +18,7 @@ fn canon_af_areas<R: Read + Seek>(
     let le = p.le;
     let n_shorts = match entry.typ {
         3 => entry.count as usize,
-        7 if entry.count % 2 == 0 => entry.count as usize / 2,
+        7 if entry.count.is_multiple_of(2) => entry.count as usize / 2,
         _ => return None,
     };
     if !(8..=200_000).contains(&n_shorts) {
@@ -118,10 +118,9 @@ fn canon_af_in_tiff<R: Read + Seek>(
         .iter()
         .find(|e| e.tag == 0x0026 || e.tag == 0x003C)
         .copied()
+        && let Some(areas) = canon_af_areas(p, &entry)
     {
-        if let Some(areas) = canon_af_areas(p, &entry) {
-            return Some(areas);
-        }
+        return Some(areas);
     }
 
     let mut makernote = entries
@@ -133,13 +132,13 @@ fn canon_af_in_tiff<R: Read + Seek>(
             .iter()
             .find(|e| e.tag == 0x8769)
             .map(|e| e.as_u32(le) as usize);
-        if let Some(exif_off) = exif_off {
-            if let Some((exif_entries, _)) = p.parse_ifd(exif_off) {
-                makernote = exif_entries
-                    .iter()
-                    .find(|e| e.tag == 0x927C)
-                    .map(|e| e.as_u32(le) as usize);
-            }
+        if let Some(exif_off) = exif_off
+            && let Some((exif_entries, _)) = p.parse_ifd(exif_off)
+        {
+            makernote = exif_entries
+                .iter()
+                .find(|e| e.tag == 0x927C)
+                .map(|e| e.as_u32(le) as usize);
         }
     }
     let makernote = makernote?;
@@ -234,21 +233,23 @@ pub(crate) fn parse_cr3<R: Read + Seek>(mut src: Source<R>) -> Result<RawMeta> {
                         let Some(cmt) = read_iso_box(&mut src, p3, uuid_box.end) else {
                             break;
                         };
-                        if &cmt.typ == b"CMT1" && orientation.is_none() {
-                            if let Some(v) = orientation_in_tiff(&mut src, cmt.payload) {
-                                orientation = Some(v);
-                            }
+                        if &cmt.typ == b"CMT1"
+                            && orientation.is_none()
+                            && let Some(v) = orientation_in_tiff(&mut src, cmt.payload)
+                        {
+                            orientation = Some(v);
                         }
-                        if &cmt.typ == b"CMT3" && focus.is_empty() {
-                            if let Some((le, ifd0)) = read_tiff_header_at(&mut src, cmt.payload) {
-                                let mut cp = TiffParser {
-                                    src: &mut src,
-                                    le,
-                                    base: cmt.payload,
-                                };
-                                if let Some(areas) = canon_af_in_tiff(&mut cp, ifd0) {
-                                    focus = areas;
-                                }
+                        if &cmt.typ == b"CMT3"
+                            && focus.is_empty()
+                            && let Some((le, ifd0)) = read_tiff_header_at(&mut src, cmt.payload)
+                        {
+                            let mut cp = TiffParser {
+                                src: &mut src,
+                                le,
+                                base: cmt.payload,
+                            };
+                            if let Some(areas) = canon_af_in_tiff(&mut cp, ifd0) {
+                                focus = areas;
                             }
                         }
                         p3 = cmt.end;
@@ -258,41 +259,34 @@ pub(crate) fn parse_cr3<R: Read + Seek>(mut src: Source<R>) -> Result<RawMeta> {
             }
         } else if &box_.typ == b"uuid" {
             let probe_len = box_.len.min(4096);
-            if let Some(probe) = src.read_at(box_.payload, probe_len) {
-                if let Some(k) = probe.windows(4).position(|w| w == b"PRVW") {
-                    if k >= 4 {
-                        let bsize = u32::from_be_bytes([
-                            probe[k - 4],
-                            probe[k - 3],
-                            probe[k - 2],
-                            probe[k - 1],
-                        ]) as usize;
-                        let head_off = box_.payload.checked_add(k + 4);
-                        let mut head = [0u8; 16];
-                        if bsize >= 24
-                            && head_off.is_some_and(|o| src.read_into(o, &mut head).is_some())
-                        {
-                            let jsize = u32::from_be_bytes([head[12], head[13], head[14], head[15]])
-                                as usize;
-                            if jsize > 1024 && jsize <= bsize - 24 && jsize <= 32 * 1024 * 1024 {
-                                let jpeg_off =
-                                    box_.payload.checked_add(k).and_then(|o| o.checked_add(20));
-                                let fits = jpeg_off
-                                    .and_then(|o| o.checked_add(jsize))
-                                    .is_some_and(|end| end <= file_end);
-                                if let Some(jpeg_off) = jpeg_off {
-                                    let mut sig = [0u8; 2];
-                                    if fits
-                                        && src.read_into(jpeg_off, &mut sig).is_some()
-                                        && sig == [0xFF, 0xD8]
-                                        && preview.is_none_or(|cur| jsize > cur.len)
-                                    {
-                                        preview = Some(PreviewRef {
-                                            offset: jpeg_off,
-                                            len: jsize,
-                                        });
-                                    }
-                                }
+            if let Some(probe) = src.read_at(box_.payload, probe_len)
+                && let Some(k) = probe.windows(4).position(|w| w == b"PRVW")
+                && k >= 4
+            {
+                let bsize =
+                    u32::from_be_bytes([probe[k - 4], probe[k - 3], probe[k - 2], probe[k - 1]])
+                        as usize;
+                let head_off = box_.payload.checked_add(k + 4);
+                let mut head = [0u8; 16];
+                if bsize >= 24 && head_off.is_some_and(|o| src.read_into(o, &mut head).is_some()) {
+                    let jsize =
+                        u32::from_be_bytes([head[12], head[13], head[14], head[15]]) as usize;
+                    if jsize > 1024 && jsize <= bsize - 24 && jsize <= 32 * 1024 * 1024 {
+                        let jpeg_off = box_.payload.checked_add(k).and_then(|o| o.checked_add(20));
+                        let fits = jpeg_off
+                            .and_then(|o| o.checked_add(jsize))
+                            .is_some_and(|end| end <= file_end);
+                        if let Some(jpeg_off) = jpeg_off {
+                            let mut sig = [0u8; 2];
+                            if fits
+                                && src.read_into(jpeg_off, &mut sig).is_some()
+                                && sig == [0xFF, 0xD8]
+                                && preview.is_none_or(|cur| jsize > cur.len)
+                            {
+                                preview = Some(PreviewRef {
+                                    offset: jpeg_off,
+                                    len: jsize,
+                                });
                             }
                         }
                     }

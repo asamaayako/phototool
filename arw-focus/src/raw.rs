@@ -178,11 +178,11 @@ mod tests {
         let ifd0_off = 8usize;
         let ifd0_len = 2 + 3 * 12 + 4;
         let exif_off = ifd0_off + ifd0_len;
-        let exif_len = 2 + 1 * 12 + 4;
+        let exif_len = 2 + 12 + 4;
         let sub_off = exif_off + exif_len;
         let sub_len = 2 + 2 * 12 + 4;
         let mn_off = sub_off + sub_len;
-        let mn_len = 14 + 1 * 12;
+        let mn_len = 14 + 12;
         let vals_off = mn_off + mn_len;
         let jpeg_off = vals_off + 8;
         let jpeg: Vec<u8> = {

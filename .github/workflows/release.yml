@@ -33,12 +33,18 @@ jobs:
 
           arw_version="$(read_version arw-focus/Cargo.toml)"
           dedup_version="$(read_version cp-dedup/Cargo.toml)"
-          if [[ -z "$arw_version" || -z "$dedup_version" ]]; then
+          develop_version="$(read_version photo-develop/Cargo.toml)"
+          photo_version="$(read_version photo-rate/Cargo.toml)"
+          retouch_version="$(read_version photo-retouch/Cargo.toml)"
+          flow_version="$(read_version photo-flow/Cargo.toml)"
+          review_version="$(read_version photo-review/Cargo.toml)"
+          gui_version="$(read_version phototool/Cargo.toml)"
+          if [[ -z "$arw_version" || -z "$dedup_version" || -z "$develop_version" || -z "$photo_version" || -z "$retouch_version" || -z "$flow_version" || -z "$review_version" || -z "$gui_version" ]]; then
             echo "::error::Cargo.toml 中未找到版本号"
             exit 1
           fi
-          if [[ "$arw_version" != "$dedup_version" ]]; then
-            echo "::error::arw-focus ($arw_version) 和 cp-dedup ($dedup_version) 版本不一致"
+          if [[ "$arw_version" != "$dedup_version" || "$arw_version" != "$develop_version" || "$arw_version" != "$photo_version" || "$arw_version" != "$retouch_version" || "$arw_version" != "$flow_version" || "$arw_version" != "$review_version" || "$arw_version" != "$gui_version" ]]; then
+            echo "::error::arw-focus ($arw_version)、cp-dedup ($dedup_version)、photo-develop ($develop_version)、photo-rate ($photo_version)、photo-retouch ($retouch_version)、photo-flow ($flow_version)、photo-review ($review_version) 和 phototool ($gui_version) 版本不一致"
             exit 1
           fi
 
@@ -54,9 +60,25 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             release=true
           else
+            # 八个 crate 的版本已在上面校验一致。新增 crate 在 HEAD^ 中没有
+            # Cargo.toml 时，previous 版本按当前 version 处理，避免仅因新增而发布。
             previous_arw="$(git show HEAD^:arw-focus/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
             previous_dedup="$(git show HEAD^:cp-dedup/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
-            if [[ "$version" != "$previous_arw" || "$version" != "$previous_dedup" ]]; then
+            previous_develop="$(git show HEAD^:photo-develop/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_photo="$(git show HEAD^:photo-rate/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_retouch="$(git show HEAD^:photo-retouch/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_flow="$(git show HEAD^:photo-flow/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_review="$(git show HEAD^:photo-review/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_gui="$(git show HEAD^:phototool/Cargo.toml 2>/dev/null | read_version /dev/stdin || true)"
+            previous_arw="${previous_arw:-$version}"
+            previous_dedup="${previous_dedup:-$version}"
+            previous_develop="${previous_develop:-$version}"
+            previous_photo="${previous_photo:-$version}"
+            previous_retouch="${previous_retouch:-$version}"
+            previous_flow="${previous_flow:-$version}"
+            previous_review="${previous_review:-$version}"
+            previous_gui="${previous_gui:-$version}"
+            if [[ "$version" != "$previous_arw" || "$version" != "$previous_dedup" || "$version" != "$previous_develop" || "$version" != "$previous_photo" || "$version" != "$previous_retouch" || "$version" != "$previous_flow" || "$version" != "$previous_review" || "$version" != "$previous_gui" ]]; then
               release=true
             fi
           fi
@@ -89,6 +111,19 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Install Linux native GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-icccm4-dev libxcb-image0-dev libxcb-keysyms1-dev \
+            libxcb-randr0-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev
+
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
@@ -98,12 +133,24 @@ jobs:
           set -euo pipefail
           name="phototool-${{ matrix.target }}"
           root="dist/$name"
-          mkdir -p "$root/bin" "$root/arw-focus" "$root/cp-dedup"
+          mkdir -p "$root/bin" "$root/arw-focus" "$root/cp-dedup" "$root/photo-develop" "$root/photo-rate" "$root/photo-retouch" "$root/photo-flow" "$root/photo-review" "$root/phototool"
           cp "target/${{ matrix.target }}/release/arw-focus" "$root/bin/"
           cp "target/${{ matrix.target }}/release/cp-dedup" "$root/bin/"
-          cp pick.sh README.md LICENSE THIRD_PARTY_NOTICES.md "$root/"
+          cp "target/${{ matrix.target }}/release/photo-develop" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/photo-rate" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/photo-retouch" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/photo-flow" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/photo-review" "$root/bin/"
+          cp "target/${{ matrix.target }}/release/phototool" "$root/bin/"
+          cp pick.sh flow.sh review.sh README.md MANUAL.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md "$root/"
           cp arw-focus/README.md arw-focus/LICENSE "$root/arw-focus/"
           cp cp-dedup/README.md cp-dedup/LICENSE "$root/cp-dedup/"
+          cp photo-develop/README.md photo-develop/LICENSE photo-develop/RAWLER_LICENSE "$root/photo-develop/"
+          cp photo-rate/README.md photo-rate/LICENSE "$root/photo-rate/"
+          cp photo-retouch/README.md photo-retouch/LICENSE "$root/photo-retouch/"
+          cp photo-flow/README.md photo-flow/LICENSE "$root/photo-flow/"
+          cp photo-review/README.md photo-review/LICENSE "$root/photo-review/"
+          cp phototool/README.md phototool/LICENSE "$root/phototool/"
           tar -C dist -czf "$name.tar.gz" "$name"
 
       - uses: actions/upload-artifact@v4

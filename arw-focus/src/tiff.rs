@@ -158,12 +158,11 @@ pub(crate) fn scan_tiff<R: Read + Seek>(src: &mut Source<R>, base: usize) -> Res
         for e in &entries {
             match e.tag {
                 0x0112 => {
-                    if orientation.is_none() {
-                        if let Some(v) = e.inline_u16(le) {
-                            if matches!(v, 1..=8) {
-                                orientation = Some(v);
-                            }
-                        }
+                    if orientation.is_none()
+                        && let Some(v) = e.inline_u16(le)
+                        && matches!(v, 1..=8)
+                    {
+                        orientation = Some(v);
                     }
                 }
                 0x8769 => {
@@ -184,10 +183,10 @@ pub(crate) fn scan_tiff<R: Read + Seek>(src: &mut Source<R>, base: usize) -> Res
                         for k in 0..count.min(8) {
                             let rel = arr.checked_add(k * 4);
                             let abs = rel.and_then(|a| p.base.checked_add(a));
-                            if let Some(v) = abs.and_then(|a| p.src.u32(a, le)) {
-                                if v != 0 {
-                                    queue.push_back(v as usize);
-                                }
+                            if let Some(v) = abs.and_then(|a| p.src.u32(a, le))
+                                && v != 0
+                            {
+                                queue.push_back(v as usize);
                             }
                         }
                     }
@@ -220,13 +219,11 @@ pub(crate) fn scan_tiff<R: Read + Seek>(src: &mut Source<R>, base: usize) -> Res
                 let mut sig = [0u8; 2];
                 p.src.read_into(abs_o, &mut sig).is_some() && sig == [0xFF, 0xD8]
             };
-            if l > 2048 && fits && looks_jpeg {
-                if preview.is_none_or(|cur| l > cur.len) {
-                    preview = Some(PreviewRef {
-                        offset: abs_o,
-                        len: l,
-                    });
-                }
+            if l > 2048 && fits && looks_jpeg && preview.is_none_or(|cur| l > cur.len) {
+                preview = Some(PreviewRef {
+                    offset: abs_o,
+                    len: l,
+                });
             }
         }
 
@@ -236,15 +233,14 @@ pub(crate) fn scan_tiff<R: Read + Seek>(src: &mut Source<R>, base: usize) -> Res
     }
 
     // MakerNote 也可能在独立的 Exif IFD 里，扫描结束后再检查一次。
-    if maker_note_off.is_none() {
-        if let Some(eo) = exif_off {
-            if let Some((entries, _)) = p.parse_ifd(eo) {
-                maker_note_off = entries
-                    .iter()
-                    .find(|e| e.tag == 0x927C && e.count >= 16)
-                    .map(|e| e.as_u32(le) as usize);
-            }
-        }
+    if maker_note_off.is_none()
+        && let Some(eo) = exif_off
+        && let Some((entries, _)) = p.parse_ifd(eo)
+    {
+        maker_note_off = entries
+            .iter()
+            .find(|e| e.tag == 0x927C && e.count >= 16)
+            .map(|e| e.as_u32(le) as usize);
     }
 
     Ok(TiffScan {
@@ -273,7 +269,7 @@ pub fn orient_norm(nx: f32, ny: f32, orientation: u16) -> (f32, f32) {
 /// 这个方向会不会交换宽高（5~8 是 90° 类旋转）。
 #[allow(dead_code)]
 pub fn swaps_dims(orientation: u16) -> bool {
-    matches!(orientation, 5 | 6 | 7 | 8)
+    matches!(orientation, 5..=8)
 }
 
 #[cfg(test)]

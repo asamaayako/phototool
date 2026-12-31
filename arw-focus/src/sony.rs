@@ -91,10 +91,10 @@ fn scan_focus<R: Read + Seek>(src: &mut Source<R>) -> Option<FocusArea> {
         while let Some(rel) = buf.get(search..)?.windows(SIG.len()).position(|w| w == SIG) {
             let abs = base + search + rel;
             // 完全落在 carry 里的签名上一轮已经试过，跳过
-            if abs + SIG.len() > pos {
-                if let Some(fl) = focus_in_maker_note(src, abs) {
-                    return Some(fl);
-                }
+            if abs + SIG.len() > pos
+                && let Some(fl) = focus_in_maker_note(src, abs)
+            {
+                return Some(fl);
             }
             search += rel + SIG.len();
         }

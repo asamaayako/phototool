@@ -7,4 +7,4 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-sha2 = "0.10"
+tempfile = "3"
