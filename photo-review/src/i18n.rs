@@ -32,6 +32,18 @@ pub enum Key {
     Adjust,
     Liquify,
     Heal,
+    DodgeBurn,
+    Dodge,
+    Burn,
+    ResetDodgeBurn,
+    DodgeBurnHint,
+    StateSaved,
+    StatePending,
+    StateReadError,
+    StateVersionError,
+    StateInvalid,
+    StateWriteError,
+    StateChanged,
     BrushRadius,
     BrushStrength,
     UndoStroke,
@@ -39,6 +51,8 @@ pub enum Key {
     ResetHeal,
     BrushHint,
     HealHint,
+    HealNoTexture,
+    HealOriginalExport,
     NoBrushPreview,
     LiquifyViewHint,
     Exposure,
@@ -66,6 +80,14 @@ pub enum Key {
     Status,
     Error,
     TargetError,
+    TargetMissing,
+    TargetNotSet,
+    TargetConflict,
+    PreviewUnavailable,
+    Unavailable,
+    PreviousEdits,
+    MigrateEdits,
+    DiscardEdits,
     Manifest,
     Recipe,
     RecipeFile,
@@ -108,6 +130,34 @@ impl I18n {
 
     pub const fn text(self, key: Key) -> &'static str {
         translate(self.lang, key)
+    }
+
+    pub fn brush_count(self, brush: Key, count: usize) -> String {
+        let name = self.text(brush);
+        match self.lang {
+            Lang::ZhCn => format!("{name}（{count}）"),
+            Lang::English => format!("{name} ({count})"),
+        }
+    }
+
+    pub fn undo_stroke(self, brush: Key, count: usize) -> String {
+        let label = self.brush_count(brush, count);
+        match self.lang {
+            Lang::ZhCn => format!("{}{label}", self.text(Key::UndoStroke)),
+            Lang::English => format!("{} {label}", self.text(Key::UndoStroke)),
+        }
+    }
+
+    pub fn brush_history_hint(self, brush: Key) -> String {
+        let name = self.text(brush);
+        match self.lang {
+            Lang::ZhCn => {
+                format!("括号内是当前照片的{name}笔数。撤销移除最后一笔，重置清空全部{name}笔画。")
+            }
+            Lang::English => format!(
+                "The count shows {name} strokes on this photo. Undo removes the last stroke. Reset clears all {name} strokes."
+            ),
+        }
     }
 
     pub fn item(self, index: usize, total: usize, id: &str) -> String {
@@ -251,12 +301,44 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::English, Key::Liquify) => "Liquify",
         (Lang::ZhCn, Key::Heal) => "修复",
         (Lang::English, Key::Heal) => "Heal",
+        (Lang::ZhCn, Key::DodgeBurn) => "光影",
+        (Lang::English, Key::DodgeBurn) => "Dodge & Burn",
+        (Lang::ZhCn, Key::Dodge) => "减淡（提亮）",
+        (Lang::English, Key::Dodge) => "Dodge",
+        (Lang::ZhCn, Key::Burn) => "加深（压暗）",
+        (Lang::English, Key::Burn) => "Burn",
+        (Lang::ZhCn, Key::ResetDodgeBurn) => "重置光影",
+        (Lang::English, Key::ResetDodgeBurn) => "Reset Dodge & Burn",
+        (Lang::ZhCn, Key::DodgeBurnHint) => {
+            "在调整后图像上左键单击或拖动，松开完成一笔。重复涂抹可叠加效果。"
+        }
+        (Lang::English, Key::DodgeBurnHint) => {
+            "Left-click or drag on After. Release to finish a stroke. Paint again to build up the effect."
+        }
+        (Lang::ZhCn, Key::StateSaved) => "编辑已保存",
+        (Lang::English, Key::StateSaved) => "Edits saved",
+        (Lang::ZhCn, Key::StatePending) => "编辑待保存",
+        (Lang::English, Key::StatePending) => "Edits pending",
+        (Lang::ZhCn, Key::StateReadError) => "无法读取审阅状态，已停用自动保存",
+        (Lang::English, Key::StateReadError) => "Cannot read review state. Autosave disabled",
+        (Lang::ZhCn, Key::StateVersionError) => "不支持此审阅状态版本，已停用自动保存",
+        (Lang::English, Key::StateVersionError) => {
+            "Unsupported review state version. Autosave disabled"
+        }
+        (Lang::ZhCn, Key::StateInvalid) => "审阅状态损坏或记录无效，已停用自动保存",
+        (Lang::English, Key::StateInvalid) => {
+            "Corrupt review state or invalid records. Autosave disabled"
+        }
+        (Lang::ZhCn, Key::StateWriteError) => "审阅状态保存失败",
+        (Lang::English, Key::StateWriteError) => "Failed to save review state",
+        (Lang::ZhCn, Key::StateChanged) => "状态文件已在外部更改，已停用自动保存",
+        (Lang::English, Key::StateChanged) => "State file changed externally. Autosave disabled",
         (Lang::ZhCn, Key::BrushRadius) => "画笔半径（相对长边）",
         (Lang::English, Key::BrushRadius) => "Brush radius (% of long edge)",
         (Lang::ZhCn, Key::BrushStrength) => "画笔强度",
         (Lang::English, Key::BrushStrength) => "Brush strength",
-        (Lang::ZhCn, Key::UndoStroke) => "撤销上一笔",
-        (Lang::English, Key::UndoStroke) => "Undo stroke",
+        (Lang::ZhCn, Key::UndoStroke) => "撤销",
+        (Lang::English, Key::UndoStroke) => "Undo",
         (Lang::ZhCn, Key::ResetLiquify) => "重置液化",
         (Lang::English, Key::ResetLiquify) => "Reset Liquify",
         (Lang::ZhCn, Key::ResetHeal) => "重置修复",
@@ -273,11 +355,23 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::English, Key::HealHint) => {
             "Left-click or drag over a spot on After to heal it with nearby texture. Release to finish one stroke."
         }
+        (Lang::ZhCn, Key::HealNoTexture) => {
+            "预览未找到可用纹理或修复未改变像素。请缩小半径或分段涂抹。已保留笔画，全尺寸会重新取样。"
+        }
+        (Lang::English, Key::HealNoTexture) => {
+            "No usable texture or no pixel change in the preview. Try a smaller radius or shorter strokes. Strokes are saved for full-resolution sampling."
+        }
+        (Lang::ZhCn, Key::HealOriginalExport) => "全尺寸修复未生效，已按原样导出 JPEG。",
+        (Lang::English, Key::HealOriginalExport) => {
+            "No Heal strokes took effect at full resolution. Exported the original JPEG."
+        }
         (Lang::ZhCn, Key::NoBrushPreview) => "缺少调整后预览，无法使用画笔。",
         (Lang::English, Key::NoBrushPreview) => "The brush requires an After preview.",
-        (Lang::ZhCn, Key::LiquifyViewHint) => "滚轮缩放，右键或中键拖动平移（两侧同步）",
+        (Lang::ZhCn, Key::LiquifyViewHint) => {
+            "左键画 After（调整后），左拖 Before（调整前）也可平移。滚轮缩放，右键或中键拖动同步平移。"
+        }
         (Lang::English, Key::LiquifyViewHint) => {
-            "Wheel to zoom, right- or middle-drag to pan both images"
+            "Paint on After with the left button. Left-drag Before to pan. Use the wheel to zoom or drag either image with the right or middle button to pan both."
         }
         (Lang::ZhCn, Key::Exposure) => "曝光（EV）",
         (Lang::English, Key::Exposure) => "Exposure (EV)",
@@ -291,8 +385,8 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::English, Key::Tint) => "Tint (green to magenta)",
         (Lang::ZhCn, Key::Sharpness) => "锐度",
         (Lang::English, Key::Sharpness) => "Sharpness",
-        (Lang::ZhCn, Key::Reset) => "重置",
-        (Lang::English, Key::Reset) => "Reset",
+        (Lang::ZhCn, Key::Reset) => "重置六项调整",
+        (Lang::English, Key::Reset) => "Reset all six adjustments",
         (Lang::ZhCn, Key::ScoreAfter) => "评分 after",
         (Lang::English, Key::ScoreAfter) => "Score after",
         (Lang::ZhCn, Key::AdjustedNima) => "调整后 NIMA",
@@ -329,6 +423,38 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::English, Key::Error) => "error",
         (Lang::ZhCn, Key::TargetError) => "目标错误",
         (Lang::English, Key::TargetError) => "target error",
+        (Lang::ZhCn, Key::TargetNotSet) => "清单中没有成片路径，无法评分或导出。",
+        (Lang::English, Key::TargetNotSet) => {
+            "No target in the manifest. Scoring and export disabled."
+        }
+        (Lang::ZhCn, Key::TargetMissing) => "成片缺失，无法评分或导出。请恢复以下文件后按 F5",
+        (Lang::English, Key::TargetMissing) => {
+            "Photo missing. Scoring and export disabled. Restore this file and press F5"
+        }
+        (Lang::ZhCn, Key::TargetConflict) => {
+            "多个条目共用同一成片，已禁用评分和导出。请为以下 ID 重新生成独立成片"
+        }
+        (Lang::English, Key::TargetConflict) => {
+            "Entries share a target. Scoring and export disabled. Regenerate separate photos for these IDs"
+        }
+        (Lang::ZhCn, Key::PreviewUnavailable) => {
+            "成片已变化或无法生成预览。已停用编辑、评分和导出，请检查成片后按 F5。"
+        }
+        (Lang::English, Key::PreviewUnavailable) => {
+            "Target changed or preview failed. Editing, scoring and export disabled. Check the JPEG and press F5."
+        }
+        (Lang::ZhCn, Key::Unavailable) => "不可用",
+        (Lang::English, Key::Unavailable) => "Unavailable",
+        (Lang::ZhCn, Key::PreviousEdits) => {
+            "来源或成片已变化或无法核实。旧编辑和决策已隔离。迁移将替换当前编辑和决策。"
+        }
+        (Lang::English, Key::PreviousEdits) => {
+            "Source or target changed or could not be verified. Old edits and decision are set aside. Migration replaces the current edits and decision."
+        }
+        (Lang::ZhCn, Key::MigrateEdits) => "迁移旧编辑",
+        (Lang::English, Key::MigrateEdits) => "Migrate old edits",
+        (Lang::ZhCn, Key::DiscardEdits) => "丢弃旧编辑",
+        (Lang::English, Key::DiscardEdits) => "Discard old edits",
         (Lang::ZhCn, Key::Manifest) => "清单",
         (Lang::English, Key::Manifest) => "Manifest",
         (Lang::ZhCn, Key::Recipe) => "配方",
@@ -500,6 +626,51 @@ mod tests {
             zh.text(Key::ScoreAfter),
             I18n::new(Lang::ZhCn).text(Key::ScoreAfter)
         );
+    }
+
+    #[test]
+    fn brush_counts_reset_scope_and_pan_instructions_are_bilingual() {
+        let zh = I18n::default();
+        let en = I18n::new(Lang::English);
+        assert_eq!(zh.undo_stroke(Key::Liquify, 2), "撤销液化（2）");
+        assert_eq!(zh.undo_stroke(Key::Heal, 1), "撤销修复（1）");
+        assert_eq!(zh.undo_stroke(Key::DodgeBurn, 3), "撤销光影（3）");
+        assert_eq!(en.undo_stroke(Key::Liquify, 2), "Undo Liquify (2)");
+        assert_eq!(en.undo_stroke(Key::Heal, 1), "Undo Heal (1)");
+        assert_eq!(en.undo_stroke(Key::DodgeBurn, 3), "Undo Dodge & Burn (3)");
+        assert_eq!(zh.text(Key::Reset), "重置六项调整");
+        assert_eq!(en.text(Key::Reset), "Reset all six adjustments");
+        assert!(zh.text(Key::LiquifyViewHint).contains("左拖 Before"));
+        assert!(en.text(Key::LiquifyViewHint).contains("Left-drag Before"));
+        for t in [zh, en] {
+            assert!(t.text(Key::LiquifyViewHint).contains("After"));
+            for tool in [Key::Liquify, Key::Heal, Key::DodgeBurn] {
+                assert!(t.brush_history_hint(tool).contains(t.text(tool)));
+            }
+        }
+    }
+
+    #[test]
+    fn brush_and_state_labels_are_localized() {
+        for key in [
+            Key::DodgeBurn,
+            Key::Dodge,
+            Key::Burn,
+            Key::ResetDodgeBurn,
+            Key::DodgeBurnHint,
+            Key::StateSaved,
+            Key::StatePending,
+            Key::StateReadError,
+            Key::StateVersionError,
+            Key::StateInvalid,
+            Key::StateWriteError,
+            Key::StateChanged,
+        ] {
+            let zh = translate(Lang::ZhCn, key);
+            let en = translate(Lang::English, key);
+            assert!(!zh.is_empty() && !en.is_empty());
+            assert_ne!(zh, en);
+        }
     }
 
     #[test]

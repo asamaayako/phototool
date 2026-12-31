@@ -6,6 +6,8 @@
 
 它不是生成式修图：不调用云端服务、不使用 LLM/扩散模型、不改输入文件。NIMA 分数只是候选选择的参考，不是照片质量的绝对结论。
 
+递归输入目录与输出目录不能相同或互相包含。递归扫描和 Flow 一样跳过已有 run。要再处理一张成片，可直接传入该文件路径。
+
 ## 用法
 
 ```bash
@@ -64,7 +66,7 @@ cargo build --release --locked -p photo-retouch
 | `--develop-recipe <FILE>` | 内置默认配方 | `photo-develop` 严格 JSON 配方；仅 `--raw` 下有效，单独使用退出码 2 |
 | `--alpha <ALPHA>` | NIMA 自动选档 | 手动固定全局 auto 强度 `0.0..=1.0`；不加载 NIMA、不生成候选，仍按 `beauty`/`eyes`/`background` 检测和处理局部 |
 | `--save-recipe` | off | 每次成功输出 JPEG 时写同名 JSON 配方；dry-run 不写，已有文件不覆盖 |
-| `--report-jsonl <FILE>` | off | 仅显式指定时创建，每组一行 JSON；`create_new`，已存在退出码 2；`-n` 不写、不创建 |
+| `--report-jsonl <FILE>` | off | 整批结束时独占发布，每组一行 JSON。已有报告退出码 2，`-n` 不写 |
 | `-h, --help` | | 显示输入支持、默认值、行为和退出码 |
 | `-V, --version` | | 显示版本 |
 
@@ -144,16 +146,23 @@ cargo build --release --locked -p photo-retouch
 
 同机、同输入、同 JPEG 质量下，固定人脸白平衡开关、`--alpha`、`--beauty`、`--eyes`、`--background` 和同一显影配方的输出是确定性的；已用 ARW、CR2、CR3 样本验证 `alpha`/`beauty`/`develop` 回放，并在 ARW 真实样本上验证 version 2 的 `eyes`/`background` 回放 JPEG 字节一致。
 
+## 发布与取消
+
+JPEG 和配方先分别写入同目录隐藏的 `.photo-*.part`，刷新并同步完成后用硬链接独占发布。已存在的路径不会被覆盖。目标卷不支持硬链接时会报错。使用 `--save-recipe` 时，先写 `.photo-retouch.pending`，再发布 JSON，最后发布 JPEG 并移除标记。两个文件无法同时出现。
+
+启动器请求停止或 Unix 上收到 INT、TERM 时，在发布前或整组结束后停止，响应取消返回 `130`。取消保留已完成的组，正常退出清理本次暂存。强杀可能留下隐藏的 `.part`。若发布中断，下一次使用同一输出目录会提示核对 `.photo-retouch.pending` 并退出 `2`。确认进程已退出后，按标记里的源图、配方和成片绝对路径核对。将不完整的一组单独移出，保留其他任务已有的文件，再移走标记重跑。
+
 ## 机器可读报告
 
-`--report-jsonl <FILE>` 仅在该 flag 出现时创建报告，默认不传时不产生任何文件、不改变输出。文件用 `create_new` 创建；已存在时退出码 2，绝不覆盖。`-n` 下既不创建也不写报告。每行是一个固定字段的 JSON 对象，成功与失败都写一行，顺序与分组处理顺序一致：
+`--report-jsonl <FILE>` 仅在该 flag 出现时创建报告，默认不传时不产生任何文件、不改变输出。报告在指定文件的目录内暂存，处理完全部组后才独占发布。中途取消不发布半份报告，已经存在的报告保持原样并返回退出码 2。`-n` 下既不创建也不写报告。每行是一个固定字段的 JSON 对象，成功与失败都写一行，顺序与分组处理顺序一致：
 
 ```json
-{"source":"rundata/picked/DSC00298.JPG","target":"rundata/retouched/DSC00298_retouched.jpg","status":"ok","nima_before":4.43,"nima_after":4.66,"alpha":1.0,"beauty":0.5,"eyes":0.0,"background":0.0,"faces":1,"auto":true,"recipe":{"version":2,"source":"rundata/picked/DSC00298.JPG","develop":null,"alpha":1.0,"beauty":0.5,"eyes":0.0,"background":0.0,"auto":true},"error":null}
+{"source":"rundata/picked/DSC00298.JPG","pixel_source":"jpeg","target":"rundata/retouched/DSC00298_retouched.jpg","status":"ok","nima_before":4.43,"nima_after":4.66,"alpha":1.0,"beauty":0.5,"eyes":0.0,"background":0.0,"faces":1,"auto":true,"recipe":{"version":2,"source":"rundata/picked/DSC00298.JPG","develop":null,"alpha":1.0,"beauty":0.5,"eyes":0.0,"background":0.0,"auto":true},"error":null}
 ```
 
 - `status` 为 `ok` 或 `error`。失败时 `error` 为非空字符串，无法取得的数值写 `null`（例如手动 `--alpha` 下的 `nima_before` / `nima_after`）。
 - `recipe` 是与 sidecar 相同的配方对象；未传 `--save-recipe` 时为 `null`。
+- `pixel_source` 记录实际用作底图的 JPEG（`jpeg`）、RAW 内嵌预览（`embedded_preview`）或真实显影图（`developed_raw`）。失败时为 `null`。配方中的 `develop` 仍记录请求的显影参数。
 - `photo-flow` 用该报告组装 `manifest.json`，不解析人类可读 stdout。
 
 ## 模型与许可

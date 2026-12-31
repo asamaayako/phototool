@@ -8,6 +8,14 @@ use clap::Parser;
 use crate::form::Tool;
 
 pub const WORKER_ENV: &str = "PHOTOTOOL_WORKER";
+pub(crate) const STOP_PIPE: &str = "PHOTOTOOL_STOP_PIPE";
+
+pub(crate) fn cooperative(tool: Tool) -> bool {
+    matches!(
+        tool,
+        Tool::PhotoDevelop | Tool::PhotoRate | Tool::PhotoRetouch
+    )
+}
 
 pub enum ParsedTool {
     ArwFocus(arw_focus::Args),
@@ -90,6 +98,19 @@ pub fn run_named(tool_name: &str, args: Vec<OsString>) -> u8 {
 pub fn run_from_env() -> Option<u8> {
     let name = std::env::var_os(WORKER_ENV)?;
     let name = name.to_string_lossy().into_owned();
+    if Tool::from_crate_name(&name).is_some_and(cooperative) {
+        photo_develop::stop::install_signals();
+        // Only the direct worker owns the launcher pipe. Its detector child has null stdin.
+        if std::env::var_os(STOP_PIPE).is_some()
+            && std::env::var_os("PHOTO_RETOUCH_DETECT_WORKER").is_none()
+        {
+            std::thread::spawn(|| {
+                use std::io::Read;
+                let _ = std::io::stdin().read(&mut [0]);
+                photo_develop::stop::request();
+            });
+        }
+    }
     let args = std::env::args_os().skip(1).collect();
     Some(run_named(&name, args))
 }
@@ -104,6 +125,7 @@ mod tests {
         forms.arw_focus.paths = "/tmp/input.ARW".to_owned();
         forms.cp_dedup.paths = "/tmp/input.jpg\n/tmp/destination".to_owned();
         forms.photo_review.run_dir = "/tmp/flow".to_owned();
+        forms.photo_review.state = "/tmp/my state.json".to_owned();
         forms
     }
 

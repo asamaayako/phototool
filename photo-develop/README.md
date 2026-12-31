@@ -41,8 +41,8 @@ photo-develop [OPTIONS] [INPUT]...
 - 输出名是 `<stem>_developed.jpg`。
 - 目标已存在时自动尝试 `<stem>_developed_1.jpg`、`_2.jpg`……。
 - 同一批输入含相同 stem 时也使用同样的序号规则，结果按输入排序确定。
-- 最终写文件使用 `create_new`：如果遇到竞态，绝不覆盖已有文件。
-- 编码失败会清理本次创建的部分文件。
+- 在目标目录独占创建隐藏的 `.photo-*.part`，完成 JPEG 编码、刷新和同步后，用硬链接一次发布完整文件。目标被抢占或文件系统不支持硬链接时，该张失败，已有文件保留。
+- Unix 上收到 INT 或 TERM 时在发布前或下一张开始前停止。正常失败或取消会清理本次暂存，强杀可能留下隐藏文件。已发布的 JPEG 保留。
 
 普通模式下，输出目录在非 dry-run 且至少有一个输入时创建。空目录被视为无输入，正常退出且不创建输出目录；`--stats` 不创建输出目录。
 
@@ -118,6 +118,7 @@ rawler 0.8 没有公开的曝光、高光、阴影、降噪或锐化处理算子
 | `0` | 所有输入均成功；空输入集合也算成功 |
 | `1` | 一个或多个图片失败，程序继续处理并写出其余成功项 |
 | `2` | 参数、配方或全局初始化错误，例如 quality 越界、配方非法、输入不存在、无法准备输出目录 |
+| `130` | 在安全边界响应取消，已发布的 JPEG 保留 |
 
 单张损坏或不受 rawler 支持的 RAW 会记为失败，rawler 的 panic 也按图片错误捕获，不会中断后续图片。
 
@@ -160,6 +161,6 @@ write_jpeg("shot.jpg".as_ref(), &image, 95)?;
 
 ## 库入口与 phototool
 
-原有显影、测量、输出路径和模型 API 继续公开，同时新增 CLI 入口 `photo_develop::Args` 与 `photo_develop::run(args) -> anyhow::Result<u8>`。`src/main.rs` 只解析和转发，不改真实传感器 RAW 流水线、默认配方、质量参数或退出码。
+原有显影、测量、输出路径和模型 API 继续公开，同时新增 CLI 入口 `photo_develop::Args` 与 `photo_develop::run(args) -> anyhow::Result<u8>`。独立 CLI 负责安装停止信号处理器。库入口不接管宿主的信号处理。
 
 `phototool` 的 photo-develop 标签页以独立 worker 执行，适合把 working directory 设为 `/tmp` 或其他工作目录，避免临时输出写进用户目录。

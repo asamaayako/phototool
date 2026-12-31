@@ -1,7 +1,8 @@
 //! 输出命名、JPEG 编码与防覆盖写入。
 
+use crate::publication::StagedFile;
+use crate::stop;
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -33,7 +34,7 @@ pub fn unique_output_path(
             format!("{base}_{index}.jpg")
         };
         let candidate = output_dir.join(name);
-        if !candidate.exists() && !reserved.contains(&candidate) {
+        if candidate.symlink_metadata().is_err() && !reserved.contains(&candidate) {
             reserved.insert(candidate.clone());
             return candidate;
         }
@@ -65,38 +66,31 @@ fn validate_quality(quality: u8) -> Result<()> {
     Ok(())
 }
 
-/// 以 `create_new` 写入 JPEG；目标已存在或编码失败时绝不覆盖。
-///
-/// 写入失败会删除本次创建的部分文件。调用方负责事先创建父目录。
+/// 在同目录中编码、刷新，再独占发布。调用方负责事先创建父目录。
 pub fn write_jpeg(path: &Path, image: &DevelopedImage, quality: u8) -> Result<()> {
     validate_quality(quality)?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("创建输出文件失败：{}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    let result = (|| -> Result<()> {
+    stop::checkpoint()?;
+    let mut staging = StagedFile::create(path)
+        .with_context(|| format!("暂存输出文件失败：{}", path.display()))?;
+    {
+        let mut writer = BufWriter::new(staging.file());
         let rgb = image.to_rgb8();
-        let encoder = JpegEncoder::new_with_quality(&mut writer, quality);
-        encoder
+        JpegEncoder::new_with_quality(&mut writer, quality)
             .write_image(&rgb, image.width, image.height, ExtendedColorType::Rgb8)
             .with_context(|| format!("编码 JPEG 失败：{}", path.display()))?;
-        writer
-            .flush()
-            .with_context(|| format!("刷新输出文件失败：{}", path.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(writer);
-        let _ = fs::remove_file(path);
+        writer.flush().context("刷新 JPEG 失败")?;
     }
-    result
+    let ready = staging.finish()?;
+    stop::checkpoint()?;
+    ready
+        .publish(path)
+        .with_context(|| format!("发布 JPEG 失败：{}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn collision_gets_numbered_suffix_and_reserved_paths_are_not_reused() {
@@ -115,6 +109,25 @@ mod tests {
         let third = unique_output_path(dir.path(), source, &mut reserved);
         assert_eq!(third, dir.path().join("DSC0001_developed_2.jpg"));
         assert_eq!(fs::read(&first).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn writes_a_complete_jpeg_and_preserves_collisions_and_bad_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.jpg");
+        let image = DevelopedImage {
+            width: 24,
+            height: 16,
+            pixels: vec![[0.2, 0.4, 0.6]; 24 * 16],
+        };
+        write_jpeg(&target, &image, 95).unwrap();
+        let encoded = fs::read(&target).unwrap();
+        assert_eq!(encoded, encode_jpeg(&image, 95).unwrap());
+        assert_eq!(image::image_dimensions(&target).unwrap(), (24, 16));
+        assert!(write_jpeg(&target, &image, 10).is_err());
+        assert!(write_jpeg(&target.join("bad.jpg"), &image, 95).is_err());
+        assert_eq!(fs::read(target).unwrap(), encoded);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]

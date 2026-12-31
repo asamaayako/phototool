@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    DevelopRecipe, develop_file, is_raw_path, measure_image, unique_output_path, write_jpeg,
+    DevelopRecipe, develop_file, is_raw_path, measure_image, stop, unique_output_path, write_jpeg,
 };
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -51,6 +51,7 @@ const AFTER_HELP: &str = r#"示例:
   0  所有输入均成功
   1  一个或多个图片失败，但已继续处理剩余输入
   2  参数、配方或全局初始化错误（如质量越界、配方非法、无法准备输出目录）
+  130  已取消，已发布的文件保留
 
 退出码 2 时不会把单个图片失败伪装成全局错误；反过来，退出码 1 也不表示批处理未完成。"#;
 
@@ -140,6 +141,9 @@ pub fn run(args: Args) -> Result<u8> {
     let jobs = reserve_outputs(&inputs, &args.output);
     if args.dry_run {
         for job in &jobs {
+            if stop::requested() {
+                return Ok(stop::CANCELLED);
+            }
             if args.verbose {
                 eprintln!(
                     "planned: {} -> {}",
@@ -155,6 +159,9 @@ pub fn run(args: Args) -> Result<u8> {
     // 每张全分辨率浮点图像会占数百 MB，串行处理可避免批处理放大内存峰值。
     let mut failures = 0usize;
     for job in &jobs {
+        if stop::requested() {
+            return Ok(stop::cancelled(&args.output));
+        }
         if args.verbose {
             eprintln!("developing {}", job.source.display());
         }
@@ -173,6 +180,9 @@ pub fn run(args: Args) -> Result<u8> {
                         );
                     }
                     println!("{}", job.target.display());
+                }
+                Err(error) if error.is::<stop::Cancelled>() => {
+                    return Ok(stop::cancelled(&args.output));
                 }
                 Err(error) => {
                     failures += 1;
@@ -199,6 +209,9 @@ fn run_stats(inputs: &[PathBuf], recipe: &DevelopRecipe, verbose: bool) -> u8 {
     let mut writer = std::io::BufWriter::new(stdout.lock());
     let mut failures = 0usize;
     for source in inputs {
+        if stop::requested() {
+            return stop::CANCELLED;
+        }
         if verbose {
             eprintln!("stats {}", source.display());
         }

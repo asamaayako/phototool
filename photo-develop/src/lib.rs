@@ -7,8 +7,10 @@
 
 pub mod develop;
 pub mod output;
+pub mod publication;
 pub mod recipe;
 pub mod stats;
+pub mod stop;
 
 pub use develop::{DevelopedImage, develop_file, develop_raw, develop_raw_with_orientation};
 pub use output::{encode_jpeg, render_jpeg, unique_output_path, write_jpeg};

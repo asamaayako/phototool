@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::apply_orientation;
-use crate::detect::Detector;
+use crate::detect::{Detector, Face};
 use crate::raw::{FocusArea, parse_raw};
 use crate::tiff::orient_norm;
 use anyhow::{Context, Result, bail};
@@ -20,7 +20,7 @@ use walkdir::WalkDir;
     version,
     about = "筛选 AF 对焦点/合焦框落在眼睛（瞳孔）上的 Sony ARW / Canon CR2 / CR3 原片，输出符合条件的文件路径",
     long_about = "筛选 AF 对焦点/合焦框落在眼睛（瞳孔）上的 Sony ARW / Canon CR2 / CR3 原片，输出符合条件的文件路径。\n\n输入为 .arw/.cr2/.cr3 文件或目录（可多个；目录递归查找，扩展名不区分大小写）。stdout 每行输出一个 PASS 路径，日志和错误只走 stderr；筛选本身不写文件。默认用内嵌 JPEG 预览检测人脸；--raw 改用 photo-develop 真实传感器显影图，且显影失败不会回退预览。",
-    after_help = "判定：Sony ARW 读 FocusLocation (0x2027) 作为 AF 点；Canon CR2/CR3 读 AFInfo2/AFInfo3（0x0026/0x003C）的合焦框。AF 点/框边缘到最近眼睛的距离 <= 两眼间距 × --tol 即 PASS。无对焦区域、无内嵌预览或无可用人眼则 FAIL；多个对焦区域/多张脸时任意一只眼满足阈值即 PASS。--raw 下无内嵌预览也可工作，但真实显影失败按单图失败处理。\n\n示例：\n  arw-focus ~/Pictures/2026-12 > picked.txt\n  arw-focus a.ARW b.CR2 b.CR3 photos/ --tol 0.12 -v\n  arw-focus a.ARW --raw --develop-recipe develop.json\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup ./rundata/picked\n\n退出码：0 正常（没有 PASS 也是 0）；1 路径不存在、单个文件处理失败或模型加载失败；2 参数错误。"
+    after_help = "判定：Sony ARW 读 FocusLocation (0x2027) 作为 AF 点；Canon CR2/CR3 读 AFInfo2/AFInfo3（0x0026/0x003C）的合焦框。AF 点/框边缘到最近眼睛的距离 <= 两眼间距 × --tol 即 PASS。无对焦区域、无内嵌预览或无可用人眼则 FAIL；多个对焦区域/多张脸时任意一只眼满足阈值即 PASS。--raw 下无内嵌预览也可工作，但真实显影失败按单图失败处理。\n\n示例：\n  arw-focus ~/Pictures/2026-12 > picked.txt\n  arw-focus a.ARW b.CR2 b.CR3 photos/ --tol 0.12 -v\n  arw-focus a.ARW --raw --develop-recipe develop.json\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup --verified ./rundata/picked\n\n退出码：0 正常（没有 PASS 也是 0）；1 路径不存在、单个文件处理失败或模型加载失败；2 参数错误。"
 )]
 pub struct Args {
     /// 输入 RAW 文件或文件夹（可多个；文件夹递归查找 .arw/.cr2/.cr3）
@@ -129,6 +129,67 @@ fn distance_to_area(area: &FocusArea, x: f32, y: f32) -> f32 {
     dx.hypot(dy)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FocusMatch {
+    ratio: f32,
+    score: f32,
+    eye: [f32; 2],
+    idx: usize,
+    distance: f32,
+}
+
+impl FocusMatch {
+    fn passes(self, tol: f32) -> bool {
+        self.ratio <= tol
+    }
+}
+
+fn best_focus(
+    areas: &[FocusArea],
+    faces: &[Face],
+    orientation: u16,
+    (dw, dh): (f32, f32),
+) -> Option<FocusMatch> {
+    let mut best: Option<FocusMatch> = None;
+    for (idx, area) in areas.iter().enumerate() {
+        if area.full_w == 0 || area.full_h == 0 {
+            continue;
+        }
+        for face in faces {
+            let eyes = [face.kps[0], face.kps[1]];
+            let [le, re] = eyes;
+            // 检测图像素只用于过滤过小的人眼。每个 AF 区域有自己的参考尺寸。
+            let display_dist = ((le[0] - re[0]) * dw).hypot((le[1] - re[1]) * dh);
+            if display_dist < 1.5 {
+                continue;
+            }
+            let sensor = eyes.map(|[x, y]| {
+                let (sx, sy) = display_to_sensor(x, y, orientation);
+                (sx * area.full_w as f32, sy * area.full_h as f32)
+            });
+            let [(lx, ly), (rx, ry)] = sensor;
+            let eye_dist = (lx - rx).hypot(ly - ry);
+            if !eye_dist.is_finite() || eye_dist == 0.0 {
+                continue;
+            }
+            for (eye, (x, y)) in eyes.into_iter().zip(sensor) {
+                let distance = distance_to_area(area, x, y);
+                let ratio = distance / eye_dist;
+                if best.is_none_or(|m| ratio < m.ratio) {
+                    best = Some(FocusMatch {
+                        ratio,
+                        score: face.score,
+                        eye,
+                        idx,
+                        distance,
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
 fn check_raw(
     path: &Path,
     detector: &mut Option<Detector>,
@@ -200,34 +261,8 @@ fn check_raw(
         })
         .collect();
 
-    // 找离 AF 区域最近的任意一只眼（任意一张脸），距离用「两眼间距」归一化。
-    // (distance / eye_dist, face score, eye, area index, distance in px)
-    let mut best: Option<(f32, f32, [f32; 2], usize, f32)> = None;
-    for (idx, area) in meta.focus.iter().enumerate() {
-        if area.full_w == 0 || area.full_h == 0 {
-            continue;
-        }
-        let fw = area.full_w as f32;
-        let fh = area.full_h as f32;
-        for face in &faces {
-            let le = face.kps[0];
-            let re = face.kps[1];
-            let eye_dist = ((le[0] - re[0]) * dw).hypot((le[1] - re[1]) * dh);
-            if eye_dist < 1.5 {
-                continue;
-            }
-            for eye in [le, re] {
-                let (sx, sy) = display_to_sensor(eye[0], eye[1], meta.orientation);
-                let distance = distance_to_area(area, sx * fw, sy * fh);
-                let ratio = distance / eye_dist;
-                if best.is_none_or(|(br, _, _, _, _)| ratio < br) {
-                    best = Some((ratio, face.score, eye, idx, distance));
-                }
-            }
-        }
-    }
-
-    let passed = best.is_some_and(|(ratio, _, _, _, _)| ratio <= args.tol);
+    let best = best_focus(&meta.focus, &faces, meta.orientation, (dw, dh));
+    let passed = best.is_some_and(|m| m.passes(args.tol));
 
     if args.verbose {
         let read_total = meta.bytes_read + preview_info.map_or(0, |(_, len)| len);
@@ -236,7 +271,13 @@ fn check_raw(
             n => format!("AF区域={n} "),
         };
         let detail = match best {
-            Some((ratio, score, eye, idx, distance)) => format!(
+            Some(FocusMatch {
+                ratio,
+                score,
+                eye,
+                idx,
+                distance,
+            }) => format!(
                 "最近眼睛=({:.4}, {:.4}) 距离 = {ratio:.3} × 眼距（AF区#{}，{distance:.1}px，脸分 {score:.2}）",
                 eye[0],
                 eye[1],
@@ -322,6 +363,85 @@ pub fn run(args: Args) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn face(left: [f32; 2], right: [f32; 2]) -> Face {
+        Face {
+            bbox: [0.; 4],
+            score: 0.9,
+            kps: [left, right, [0.; 2], [0.; 2], [0.; 2]],
+        }
+    }
+
+    #[test]
+    fn focus_ratio_is_independent_of_preview_size_and_includes_threshold() {
+        let faces = [face([0.4, 0.25], [0.5, 0.25])];
+        let tol = Args::try_parse_from(["arw-focus", "x.ARW"]).unwrap().tol;
+        assert_eq!(tol, 0.18);
+        for size in [(1500., 1000.), (6000., 4000.)] {
+            for (offset, pass) in [(60, true), (108, true), (109, false)] {
+                let point = FocusArea::point(6000, 4000, 2400 - offset, 1000);
+                let m = best_focus(&[point], &faces, 1, size).unwrap();
+                assert!((m.ratio - offset as f32 / 600.).abs() < 1e-6, "{m:?}");
+                assert_eq!(m.passes(tol), pass);
+            }
+        }
+    }
+
+    #[test]
+    fn focus_compares_ratios_across_different_af_reference_sizes() {
+        let faces = [face([0.4, 0.25], [0.5, 0.25])];
+        // 90 / 600 优于 30 / 150，不能直接比较两套参考尺寸中的绝对距离。
+        let areas = [
+            FocusArea::point(6000, 4000, 2310, 1000),
+            FocusArea::point(1500, 1000, 570, 250),
+        ];
+        let m = best_focus(&areas, &faces, 1, (1500., 1000.)).unwrap();
+        assert_eq!((m.idx, m.distance, m.ratio), (0, 90., 0.15));
+    }
+
+    #[test]
+    fn focus_rotates_both_eyes_back_for_points_and_boxes() {
+        // 传感器两眼在 (1500, 1500)、(2250, 2000)，逐项给出旋正后的坐标。
+        for (orientation, left, right) in [
+            (6, [0.625, 0.25], [0.5, 0.375]),
+            (8, [0.375, 0.75], [0.5, 0.625]),
+        ] {
+            let faces = [face(left, right)];
+            let point = FocusArea::point(6000, 4000, 2450, 2000);
+            let rect = FocusArea {
+                w: 240.,
+                h: 60.,
+                ..point
+            };
+            for size in [(1000., 1500.), (4000., 6000.)] {
+                let far = best_focus(&[point], &faces, orientation, size).unwrap();
+                assert!(!far.passes(0.18));
+                let near = best_focus(&[point, rect], &faces, orientation, size).unwrap();
+                assert_eq!((near.idx, near.eye, near.distance), (1, right, 80.));
+                assert!((near.ratio - 80. / 750_f32.hypot(500.)).abs() < 1e-6);
+                assert!(near.passes(0.18));
+                let inside = FocusArea { w: 420., ..rect };
+                assert_eq!(
+                    best_focus(&[inside], &faces, orientation, size)
+                        .unwrap()
+                        .ratio,
+                    0.
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn focus_filters_tiny_eyes_in_display_pixels_and_skips_invalid_areas() {
+        let areas = [
+            FocusArea::point(0, 4000, 0, 0),
+            FocusArea::point(6000, 4000, 1500, 2000),
+        ];
+        let faces = [face([0.25, 0.5], [0.375, 0.5])];
+        assert!(best_focus(&areas, &faces, 1, (11., 8.)).is_none());
+        let m = best_focus(&areas, &faces, 1, (12., 8.)).unwrap();
+        assert_eq!((m.idx, m.ratio), (1, 0.));
+    }
 
     #[test]
     fn cli_raw_flags_are_opt_in_and_recipe_requires_raw() {

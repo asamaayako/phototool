@@ -1,6 +1,6 @@
 //! Full-resolution work. Only a validated manifest target enters this pipeline.
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,11 +8,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail, ensure};
-use cp_dedup::{CopyOutcome, copy_dedup_verified};
+use cp_dedup::CopyOutcome;
 use image::{DynamicImage, RgbImage, codecs::jpeg::JpegEncoder};
 use photo_rate::model::AestheticModel;
 
-use crate::{Edits, ReviewState, TargetRevision, resolve_review_target};
+use crate::{Edits, FileRevision, ReviewState, SourceIdentity};
 
 #[derive(Debug)]
 pub(crate) enum Task {
@@ -45,8 +45,9 @@ impl Task {
 pub(crate) struct Job {
     run: PathBuf,
     id: String,
+    source: SourceIdentity,
     target: String,
-    revision: TargetRevision,
+    revision: FileRevision,
     edits: Edits,
     task: Task,
 }
@@ -54,11 +55,18 @@ pub(crate) struct Job {
 pub(crate) enum Output {
     Score(f32),
     Export(PathBuf, CopyOutcome),
+    UnchangedHeal(PathBuf, CopyOutcome),
 }
 
 impl ReviewState {
     pub(crate) fn job(&self, task: Task) -> Result<Job> {
         let review = self.current_item().context("No image selected")?;
+        if review.isolated.is_some()
+            && let Some(error) =
+                review.target_message(crate::i18n::I18n::new(crate::i18n::Lang::English))
+        {
+            bail!("{error}");
+        }
         ensure!(
             review.can_accept(),
             "Item {} has no usable target",
@@ -67,6 +75,7 @@ impl ReviewState {
         Ok(Job {
             run: self.run_dir.clone(),
             id: review.item.id.clone(),
+            source: review.source.clone(),
             target: review.item.target.clone().context("Missing target")?,
             revision: self.sessions[self.current]
                 .revision
@@ -85,6 +94,7 @@ impl ReviewState {
     ) -> Result<Option<CompletionNotice>> {
         let same_target = self.current_item().is_some_and(|item| {
             item.item.id == job.id
+                && item.source == job.source
                 && item.item.target.as_ref() == Some(&job.target)
                 && self.sessions[self.current].revision.as_ref() == Some(&job.revision)
         });
@@ -93,19 +103,16 @@ impl ReviewState {
             && (result.as_ref().is_err_and(|e| e.is::<TargetChanged>())
                 || job.check_target().is_err());
         if changed {
-            let session = &mut self.sessions[self.current];
-            session.invalidate_results();
-            session.needs_reload = true;
-            let item = &mut self.items[self.current];
-            item.target_path = None;
-            item.target_error = Some(TargetChanged.to_string());
+            self.invalidate_target();
         }
         if !same_target || changed || self.sessions[self.current].edits != job.edits {
             let detail = match result
                 .with_context(|| format!("{} failed for item {}", job.task.label(), job.id))?
             {
                 Output::Score(raw) => CompletionDetail::Score(raw),
-                Output::Export(path, outcome) => CompletionDetail::Export { path, outcome },
+                Output::Export(path, outcome) | Output::UnchangedHeal(path, outcome) => {
+                    CompletionDetail::Export { path, outcome }
+                }
             };
             return Ok(Some(CompletionNotice { id: job.id, detail }));
         }
@@ -116,10 +123,14 @@ impl ReviewState {
                 Task::Export(_) => session.export = None,
             }
         }
-        match result.with_context(|| format!("{} failed", job.task.label()))? {
+        let output = result.with_context(|| format!("{} failed", job.task.label()))?;
+        let unchanged_heal = matches!(output, Output::UnchangedHeal(..));
+        match output {
             Output::Score(raw) => session.score = Some(raw),
-            Output::Export(path, outcome) => {
+            Output::Export(path, outcome) | Output::UnchangedHeal(path, outcome) => {
                 session.export = Some((path, outcome));
+                session.exported_without_heal = unchanged_heal;
+                self.modified |= session.decision != Some(crate::Decision::Accept);
                 session.decision = Some(crate::Decision::Accept);
             }
         }
@@ -140,11 +151,9 @@ impl std::error::Error for TargetChanged {}
 
 impl Job {
     fn check_target(&self) -> Result<()> {
-        let revision = resolve_review_target(&self.run, &self.target)
-            .and_then(|path| TargetRevision::read(&path))
-            .context(TargetChanged)?;
-        ensure!(revision == self.revision, TargetChanged);
-        Ok(())
+        self.revision
+            .check_target(&self.run, &self.target)
+            .context(TargetChanged)
     }
 
     pub fn execute(
@@ -174,39 +183,39 @@ impl Job {
         ensure!(!cancelled(), "Cancelled");
         self.check_target()?;
         let target = &self.revision.path;
-        if let Task::Export(dest) = &self.task
-            && self.edits.is_identity()
-        {
-            // Validate with the JPEG decoder regardless of the file extension.
-            image::ImageReader::with_format(
-                std::io::BufReader::new(File::open(target)?),
-                image::ImageFormat::Jpeg,
-            )
-            .decode()
-            .with_context(|| format!("Cannot decode JPEG {}", target.display()))?;
-            ensure!(!cancelled(), "Cancelled");
-            self.check_target()?;
-            let dest = export_directory(&self.run, dest)?;
-            let (path, outcome) =
-                copy_dedup_verified(target, &dest, false).context("Cannot copy original JPEG")?;
-            return Ok(Output::Export(path, outcome));
-        }
-        let decoded =
-            image::open(target).with_context(|| format!("Cannot decode {}", target.display()))?;
+        // Validate once even when the full-resolution Heal pass turns out
+        // to be a no-op and we can preserve the original JPEG.
+        let mut input = self.revision.open().context(TargetChanged)?;
+        let decoded = image::ImageReader::with_format(
+            std::io::BufReader::new(&mut input),
+            image::ImageFormat::Jpeg,
+        )
+        .decode()
+        .with_context(|| format!("Cannot decode JPEG {}", target.display()))?;
         ensure!(!cancelled(), "Cancelled");
-        let adjusted = self.edits.render(decoded.into_rgb8());
+        let (adjusted, effective) = self.edits.render_with_count(decoded.into_rgb8());
         ensure!(!cancelled(), "Cancelled");
         self.check_target()?;
         match &self.task {
             Task::Score => score(adjusted).map(Output::Score),
             Task::Export(dest) => {
                 let dest = export_directory(&self.run, dest)?;
-                let file = stage_jpeg(&adjusted, &dest, &cancelled)?;
-                self.check_target()?;
+                let original = effective == 0 && self.edits.is_identity_except_heal();
+                let file = if original {
+                    drop(adjusted);
+                    stage_original(input, &dest, &cancelled).context("Cannot copy original JPEG")?
+                } else {
+                    stage_jpeg(&adjusted, &dest, &cancelled)?
+                };
                 ensure!(!cancelled(), "Cancelled");
-                let (path, outcome) = cp_dedup::publish_staged(file, target)
-                    .context("Cannot publish adjusted JPEG")?;
-                Ok(Output::Export(path, outcome))
+                self.check_target()?;
+                let (path, outcome) =
+                    cp_dedup::publish_staged(file, target).context("Cannot publish JPEG")?;
+                Ok(if original && !self.edits.heal.is_identity() {
+                    Output::UnchangedHeal(path, outcome)
+                } else {
+                    Output::Export(path, outcome)
+                })
             }
         }
     }
@@ -259,17 +268,43 @@ impl Write for StageWriter<'_> {
     }
 }
 
+fn new_stage(dest: &Path) -> Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".photo-review-")
+        .suffix(".part")
+        .tempfile_in(dest)
+        .context("Cannot stage JPEG in output directory")
+}
+
+// Copy the same file we decoded. A path reopened after rendering could
+// already name a different photo. Both branches recheck before publication.
+fn stage_original(
+    mut input: File,
+    dest: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<tempfile::NamedTempFile> {
+    input.rewind()?;
+    let metadata = input.metadata()?;
+    let mut file = new_stage(dest)?;
+    let copied = std::io::copy(
+        &mut input,
+        &mut StageWriter {
+            file: &mut file,
+            cancelled,
+        },
+    )?;
+    ensure!(copied == metadata.len(), TargetChanged);
+    file.as_file().set_modified(metadata.modified()?)?;
+    file.as_file().set_permissions(metadata.permissions())?;
+    Ok(file)
+}
+
 fn stage_jpeg(
     image: &RgbImage,
     dest: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<tempfile::NamedTempFile> {
-    // Even a hard kill during encoding can only leave a hidden .part file.
-    let mut file = tempfile::Builder::new()
-        .prefix(".photo-review-")
-        .suffix(".part")
-        .tempfile_in(dest)
-        .context("Cannot stage JPEG in output directory")?;
+    let mut file = new_stage(dest)?;
     let mut writer = BufWriter::new(StageWriter {
         file: &mut file,
         cancelled,
@@ -440,6 +475,191 @@ mod tests {
             export(&mut state, &dest).unwrap(),
             (path, CopyOutcome::Skipped)
         );
+    }
+
+    fn light() -> crate::dodge_burn::Stroke {
+        crate::dodge_burn::Stroke {
+            tone: crate::dodge_burn::Tone::Dodge,
+            radius: 0.1,
+            strength: 0.65,
+            segments: vec![crate::brush::Segment(pos2(0.45, 0.50), pos2(0.54, 0.55))],
+        }
+    }
+
+    #[test]
+    fn gradient_without_donors_preserves_bytes_unless_another_edit_takes_effect() {
+        let (temp, mut state) = example();
+        let dest = temp.path().join("out");
+        let target = state.run_dir.join("after.jpg");
+        RgbImage::from_fn(240, 160, |x, y| Rgb([x as u8, y as u8, 50]))
+            .save(&target)
+            .unwrap();
+        state.refresh().unwrap();
+        let base = image::open(&target).unwrap().into_rgb8();
+        let middle = pos2(0.5, 0.5);
+        state.push_heal(
+            Stroke::new(
+                pos2(10. / 240., 10. / 160.),
+                pos2(230. / 240., 150. / 160.),
+                0.05,
+                1.,
+            )
+            .unwrap(),
+        );
+        state.push_heal(Stroke::new(middle, middle, 0.30, 1.).unwrap());
+        let (pixels, count) = state.sessions[0].edits.render_with_count(base.clone());
+        assert_eq!(count, 0);
+        assert_eq!(pixels, base);
+        let (path, outcome) = export(&mut state, &dest).unwrap();
+        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&target).unwrap());
+        assert_eq!(
+            path.metadata().unwrap().modified().unwrap(),
+            target.metadata().unwrap().modified().unwrap()
+        );
+        assert!(state.sessions[0].exported_without_heal);
+        assert_eq!(
+            export(&mut state, &dest).unwrap(),
+            (path, CopyOutcome::Skipped)
+        );
+        assert_eq!(state.sessions[0].edits.heal.strokes.len(), 2);
+
+        // A no-op Heal must neither skip the later lighting pass nor cause
+        // an earlier effective stroke to be discarded.
+        for step in 0..3 {
+            match step {
+                0 => state.paint_light(light(), true),
+                1 => {
+                    state.reset_dodge_burn();
+                    state.push_heal(spot());
+                }
+                _ => state.set_adjustments(edits()),
+            }
+            let edits = &state.sessions[0].edits;
+            let (pixels, count) = edits.render_with_count(base.clone());
+            assert_eq!(count, usize::from(step != 0));
+            let mut expected = edits.adjustments.apply(base.clone());
+            if step != 0 {
+                assert!(spot().apply(&mut expected));
+            }
+            let expected = edits.dodge_burn.apply(expected);
+            assert_eq!(pixels, expected);
+            let job = state.job(Task::Score).unwrap();
+            job.execute_with_scorer(
+                || false,
+                |after| {
+                    assert_eq!(after, expected);
+                    Ok(4.5)
+                },
+            )
+            .unwrap();
+            let mut bytes = Vec::new();
+            JpegEncoder::new_with_quality(&mut bytes, 95)
+                .encode_image(&expected)
+                .unwrap();
+            let (path, _) = export(&mut state, &dest).unwrap();
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert!(!state.sessions[0].exported_without_heal);
+        }
+    }
+
+    #[test]
+    fn full_resolution_retries_a_stroke_that_does_not_fit_the_preview() {
+        let (temp, mut state) = example();
+        let target = state.run_dir.join("after.jpg");
+        // At 480 px the fixed sampling rim leaves too little room for
+        // a disjoint donor. At 1440 px it fits on either side of the spot.
+        let mut photo = RgbImage::from_pixel(1440, 480, Rgb([170; 3]));
+        for y in 237..243 {
+            for x in 714..726 {
+                photo[(x, y)] = Rgb([5; 3]);
+            }
+        }
+        photo.save(&target).unwrap();
+        state.refresh().unwrap();
+        let middle = pos2(0.5, 0.5);
+        state.push_heal(Stroke::new(middle, middle, 0.165, 1.).unwrap());
+        let base = image::open(&target).unwrap();
+        let edits = &state.sessions[0].edits;
+        let small = base.thumbnail(480, 480).into_rgb8();
+        assert_eq!(edits.render_with_count(small.clone()), (small, 0));
+        let (pixels, count) = edits.render_with_count(base.into_rgb8());
+        assert_eq!(count, 1);
+        assert!(pixels[(720, 240)][0] > 150);
+        let (path, _) = export(&mut state, &temp.path().join("out")).unwrap();
+        assert!(image::open(path).unwrap().into_rgb8()[(720, 240)][0] > 150);
+        assert!(!state.sessions[0].exported_without_heal);
+    }
+
+    #[test]
+    fn dodge_burn_alone_reencodes_and_runs_last_for_score_and_export() {
+        let (temp, mut state) = example();
+        let dest = temp.path().join("out");
+        let source = state.run_dir.join("after.jpg");
+        let original = fs::read(&source).unwrap();
+        let base = image::open(&source).unwrap().into_rgb8();
+        state.paint_light(light(), true);
+        for combined in [false, true] {
+            if combined {
+                state.push_heal(spot());
+                state.push_liquify(push(), true);
+                state.set_adjustments(edits());
+            }
+            let edits = &state.sessions[0].edits;
+            let global = edits.adjustments.apply(base.clone());
+            let warped = edits.liquify.prepare(global).into_image();
+            let healed = edits.heal.apply(warped.clone());
+            let expected = edits.dodge_burn.apply(healed.clone());
+            assert_ne!(expected, healed);
+            if combined {
+                assert_ne!(expected, edits.heal.apply(edits.dodge_burn.apply(warped)));
+            }
+            let job = state.job(Task::Score).unwrap();
+            job.execute_with_scorer(
+                || false,
+                |pixels| {
+                    assert_eq!(pixels, expected);
+                    Ok(4.4)
+                },
+            )
+            .unwrap();
+            let (path, _) = export(&mut state, &dest).unwrap();
+            let mut bytes = Vec::new();
+            JpegEncoder::new_with_quality(&mut bytes, 95)
+                .encode_image(&expected)
+                .unwrap();
+            assert_ne!(bytes, original);
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn light_changes_invalidate_results_and_keep_other_tools_and_decision() {
+        let (_dir, mut state) = example();
+        state.push_heal(spot());
+        state.push_liquify(push(), true);
+        state.set_adjustments(edits());
+        state.reject_current();
+        let other = state.sessions[0].edits.clone();
+        let changes: [fn(&mut ReviewState); 5] = [
+            |s| s.paint_light(light(), true),
+            |s| s.paint_light(light(), false),
+            |s| s.paint_light(light(), true),
+            ReviewState::undo_dodge_burn,
+            ReviewState::reset_dodge_burn,
+        ];
+        for change in changes {
+            state.sessions[0].score = Some(4.4);
+            state.sessions[0].export = Some(("old.jpg".into(), CopyOutcome::Copied));
+            let stale = state.job(Task::Export("unused".into())).unwrap();
+            change(&mut state);
+            let result = Ok(Output::Export("stale.jpg".into(), CopyOutcome::Copied));
+            assert!(state.finish(stale, result).unwrap().is_some());
+            assert!(state.sessions[0].score.is_none() && state.sessions[0].export.is_none());
+            assert_eq!(state.current_decision(), Some(Decision::Reject));
+        }
+        assert_eq!(state.sessions[0].edits, other);
     }
 
     #[test]
@@ -614,6 +834,27 @@ mod tests {
     }
 
     #[test]
+    fn replacing_target_during_identity_copy_cannot_publish_or_accept() {
+        let (temp, mut state) = example();
+        let dest = temp.path().join("out");
+        let target = state.run_dir.join("after.jpg");
+        let job = state.job(Task::Export(dest.clone())).unwrap();
+        let replaced = std::cell::Cell::new(false);
+        let result = job.execute(&mut None, || {
+            if !replaced.get() && dest.is_dir() && fs::read_dir(&dest).unwrap().next().is_some() {
+                fs::rename(&target, temp.path().join("moved.jpg")).unwrap();
+                RgbImage::new(12, 6).save(&target).unwrap();
+                replaced.set(true);
+            }
+            false
+        });
+        assert!(replaced.get());
+        assert!(state.finish(job, result).unwrap_err().is::<TargetChanged>());
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
+        assert_eq!(state.current_decision(), None);
+    }
+
+    #[test]
     fn cancellation_during_encoding_removes_partial_stage_and_never_accepts() {
         let (temp, mut state) = example();
         state.set_adjustments(edits());
@@ -777,15 +1018,18 @@ mod tests {
         let global = run(&mut state, Task::Score).unwrap();
         state.push_liquify(push(), true);
         state.push_heal(spot());
+        let healed = run(&mut state, Task::Score).unwrap();
+        state.paint_light(light(), true);
         let score = run(&mut state, Task::Score).unwrap();
         run(&mut state, Task::Export(temp.path().join("output")));
         eprintln!(
-            "Original after {raw:.5}, sliders {global:.5}, sliders + Liquify + Heal {score:.5}, photo-rate {:.3}",
+            "Original after {raw:.5}, sliders {global:.5}, sliders + Liquify + Heal {healed:.5}, with Dodge {score:.5}, photo-rate {:.3}",
             photo_rate::spread_score(score)
         );
         assert!((1.0..=10.0).contains(&score));
         assert_ne!(score, raw);
-        assert_ne!(score, global);
+        assert_ne!(healed, global);
+        assert_ne!(score, healed);
         assert_eq!(state.accepted_count(), 1);
         assert_eq!(
             image::image_dimensions(temp.path().join("output/after.jpg")).unwrap(),

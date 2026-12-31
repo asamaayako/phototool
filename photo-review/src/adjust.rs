@@ -1,22 +1,39 @@
 //! Manual edits on already oriented, developed sRGB images.
 use image::{RgbImage, imageops};
 
+use crate::dodge_burn::DodgeBurn;
 use crate::heal::Heal;
 use crate::liquify::{Liquify, WarpedImage};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const MIN_RADIUS: f32 = 0.01;
 pub(crate) const MAX_RADIUS: f32 = 0.30;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Edits {
     pub adjustments: ManualAdjustments,
     pub liquify: Liquify,
     pub heal: Heal,
+    pub dodge_burn: DodgeBurn,
 }
 
 impl Edits {
     pub fn is_identity(&self) -> bool {
-        self.adjustments.is_identity() && self.liquify.is_identity() && self.heal.is_identity()
+        self.heal.is_identity() && self.is_identity_except_heal()
+    }
+
+    pub fn is_identity_except_heal(&self) -> bool {
+        self.adjustments.is_identity()
+            && self.liquify.is_identity()
+            && self.dodge_burn.is_identity()
+    }
+
+    pub fn valid(&self) -> bool {
+        self.adjustments == self.adjustments.clamped()
+            && self.liquify.valid()
+            && self.heal.valid()
+            && self.dodge_burn.valid()
     }
 
     /// The thumbnail keeps this map for incremental Liquify pushes.
@@ -24,13 +41,20 @@ impl Edits {
         self.liquify.prepare(self.adjustments.apply(after))
     }
 
-    /// Global adjustments (including sharpening) → Liquify → Heal.
+    /// Global adjustments (including sharpening) → Liquify → Heal → Dodge & Burn.
+    pub fn render_with_count(&self, after: RgbImage) -> (RgbImage, usize) {
+        let (healed, effective) = self.heal.apply_with_count(self.warp(after).into_image());
+        (self.dodge_burn.apply(healed), effective)
+    }
+
+    #[cfg(test)]
     pub fn render(&self, after: RgbImage) -> RgbImage {
-        self.heal.apply(self.warp(after).into_image())
+        self.render_with_count(after).0
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManualAdjustments {
     pub exposure: f32,
     pub contrast: f32,

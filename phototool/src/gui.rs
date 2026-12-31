@@ -3,7 +3,10 @@
 
 use std::io::{self, BufRead, BufReader, Read};
 #[cfg(unix)]
-use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::os::unix::{
+    net::UnixStream,
+    process::{CommandExt, ExitStatusExt},
+};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,35 +14,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use clap::Parser;
 use eframe::egui::{self, Color32};
 use eframe::{App, CreationContext, Frame};
 
 use crate::form::{Forms, Tool};
 use crate::i18n::{self, I18n, Key, Lang};
 use crate::pipeline::{self, PipelineError, PipelineForm, PipelineStage};
-use crate::worker::WORKER_ENV;
+use crate::worker::{self, ParsedTool, WORKER_ENV};
 
 const REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 enum ConsoleLine {
-    Raw {
-        text: String,
-        stderr: bool,
-    },
-    Message {
-        message: UiMessage,
-        stderr: bool,
-    },
-    Cancelled {
-        label: String,
-        elapsed: Duration,
-    },
-    Exited {
-        label: String,
-        exit: Option<i32>,
-        elapsed: Duration,
-    },
+    Raw { text: String, stderr: bool },
+    Message { message: UiMessage, stderr: bool },
+    Result(TaskResult),
 }
 
 impl ConsoleLine {
@@ -54,8 +44,7 @@ impl ConsoleLine {
     fn stderr(&self) -> bool {
         match self {
             Self::Raw { stderr, .. } | Self::Message { stderr, .. } => *stderr,
-            Self::Cancelled { .. } => true,
-            Self::Exited { .. } => false,
+            Self::Result(result) => !result.exit.success(),
         }
     }
 
@@ -63,12 +52,7 @@ impl ConsoleLine {
         match self {
             Self::Raw { text, .. } => text.clone(),
             Self::Message { message, .. } => message.render(i18n),
-            Self::Cancelled { label, elapsed } => i18n.console_cancelled(label, *elapsed),
-            Self::Exited {
-                label,
-                exit,
-                elapsed,
-            } => i18n.console_exited(label, *exit, *elapsed),
+            Self::Result(result) => format!("[{}]", result.render(i18n)),
         }
     }
 }
@@ -79,6 +63,7 @@ enum UiMessage {
     FailedToStart(TaskStartError),
     FailedToLocateExecutable(String),
     FailedToWait { label: String, error: String },
+    MonitorPanicked(String),
     Pipeline(PipelineError),
 }
 
@@ -91,6 +76,9 @@ impl UiMessage {
             }
             Self::FailedToLocateExecutable(error) => i18n.failed_to_locate_executable(error),
             Self::FailedToWait { label, error } => i18n.failed_to_wait(label, error),
+            Self::MonitorPanicked(label) => {
+                format!("{label} {}", i18n.text(Key::TaskMonitorPanicked))
+            }
             Self::Pipeline(error) => match error {
                 PipelineError::DestinationWithoutRoot => {
                     i18n.review_destination_no_root().to_owned()
@@ -114,16 +102,101 @@ struct TaskStartError {
 #[derive(Debug, Clone)]
 enum RunStatus {
     Idle,
-    Finished {
-        code: Option<i32>,
-        elapsed: Duration,
-    },
-    Cancelled {
-        elapsed: Duration,
-    },
-    Failed {
-        message: UiMessage,
-    },
+    Finished(TaskResult),
+    Failed { message: UiMessage },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TaskExit {
+    Natural(ExitStatus),
+    Cancelled(ExitStatus),
+}
+
+impl TaskExit {
+    fn success(self) -> bool {
+        matches!(self, Self::Natural(status) if status.success())
+    }
+
+    fn key(self, label: &str) -> Key {
+        match self {
+            Self::Cancelled(_) => Key::Cancelled,
+            Self::Natural(status) if status.success() => Key::Completed,
+            Self::Natural(status)
+                if status.code() == Some(1)
+                    && matches!(
+                        Tool::from_crate_name(label),
+                        Some(
+                            Tool::PhotoDevelop
+                                | Tool::PhotoRate
+                                | Tool::PhotoRetouch
+                                | Tool::PhotoFlow
+                        )
+                    ) =>
+            {
+                Key::PartialFailure
+            }
+            Self::Natural(_) => Key::ExecutionFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TaskResult {
+    label: String,
+    exit: TaskExit,
+    elapsed: Duration,
+    directory: Option<PathBuf>,
+}
+
+impl TaskResult {
+    fn render(&self, i18n: I18n) -> String {
+        let (TaskExit::Natural(status) | TaskExit::Cancelled(status)) = self.exit;
+        let detail = match status.code() {
+            Some(code) => format!("{} {code}", i18n.text(Key::ExitCode)),
+            #[cfg(unix)]
+            None if let Some(signal) = status.signal() => {
+                format!("{} {signal}", i18n.text(Key::Signal))
+            }
+            None => i18n.text(Key::TerminatedBySignal).to_owned(),
+        };
+        let key = self.exit.key(&self.label);
+        let mut text = format!(
+            "{} {} ({detail}, {})",
+            i18n.text(key),
+            self.label,
+            i18n.duration(self.elapsed)
+        );
+        if key == Key::Cancelled {
+            text.push_str(i18n.text(Key::PublishedKept));
+        }
+        with_directory(text, self.directory.as_deref(), i18n)
+    }
+}
+
+fn with_directory(mut text: String, directory: Option<&Path>, i18n: I18n) -> String {
+    if let Some(dir) = directory {
+        text.push_str(&format!(
+            "  {} {}",
+            i18n.text(Key::ResultDirectory),
+            dir.display()
+        ));
+    }
+    text
+}
+
+// Resolve the launch arguments once. Edited fields, blank defaults and tab changes
+// after launch must not change the directory reported for this job.
+fn output_directory(tool: Tool, args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let argv: Vec<_> = args.iter().map(Into::into).collect();
+    let dir = match worker::parse_tool_args(tool, &argv).ok()? {
+        ParsedTool::PhotoDevelop(a) if !a.dry_run && !a.stats => a.output,
+        ParsedTool::PhotoRate(a) if !a.dry_run => a.output,
+        ParsedTool::PhotoRetouch(a) if !a.dry_run => a.output,
+        ParsedTool::PhotoFlow(a) if !a.new_out => a.out.unwrap_or_else(|| "rundata/flow".into()),
+        ParsedTool::CpDedup(a) if a.paths.len() >= 2 => a.paths.last()?.clone(),
+        _ => return None,
+    };
+    std::path::absolute(cwd.join(dir)).ok()
 }
 
 // Unlike an anonymous pipe, the read end can be shut down even if a detached
@@ -140,9 +213,22 @@ fn output_pair() -> io::Result<(io::PipeReader, Stdio)> {
     Ok((reader, writer.into()))
 }
 
-fn terminate(child: &mut Child) -> io::Result<ExitStatus> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    Signal,
+    Worker,
+    Review,
+}
+
+const POLL: Duration = Duration::from_millis(25);
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn terminate(child: &mut Child, mode: StopMode) -> io::Result<TaskExit> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(TaskExit::Natural(status));
+    }
     #[cfg(unix)]
-    {
+    let (term, kill) = {
         // Keep the leader unreaped until both signals have been sent, so the
         // group ID cannot be reused even if bash exits before its children.
         let group = format!("-{}", child.id());
@@ -151,20 +237,83 @@ fn terminate(child: &mut Child) -> io::Result<ExitStatus> {
                 .args([name, "--", &group])
                 .stderr(Stdio::null())
                 .status()
+                .is_ok_and(|s| s.success())
         };
-        if signal("-TERM").is_ok_and(|status| status.success()) {
+        let term = signal("-TERM");
+        if term {
             thread::sleep(Duration::from_millis(200));
         }
-        let _ = signal("-KILL");
-    }
+        (term, signal("-KILL"))
+    };
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
+    let tree_killed = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &child.id().to_string()])
-        .output();
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let direct = child.kill().is_ok();
+    let status = child.wait()?;
+    #[cfg(unix)]
+    let interrupted = match status.signal() {
+        Some(15) => term,
+        Some(9) => kill || direct,
+        // A script can explicitly trap TERM, reap its children and exit 0.
+        None => term && mode == StopMode::Signal && status.success(),
+        _ => false,
+    };
+    #[cfg(windows)]
+    let interrupted = tree_killed || direct;
+    #[cfg(not(any(unix, windows)))]
+    let interrupted = direct;
+    Ok(if interrupted || acknowledged(mode, status) {
+        TaskExit::Cancelled(status)
+    } else {
+        TaskExit::Natural(status)
+    })
+}
 
-    // Fall back to the direct child if the group command was unavailable.
-    let _ = child.kill();
-    child.wait()
+fn acknowledged(mode: StopMode, status: ExitStatus) -> bool {
+    match mode {
+        StopMode::Worker => status.code() == Some(i32::from(photo_develop::stop::CANCELLED)),
+        StopMode::Review => status.success(),
+        StopMode::Signal => false,
+    }
+}
+
+fn wait_for_task(
+    child: &mut Child,
+    requests: Receiver<()>,
+    mode: StopMode,
+) -> io::Result<TaskExit> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(TaskExit::Natural(status));
+        }
+        if !matches!(
+            requests.recv_timeout(POLL),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
+    }
+    // A queued cancel may have raced with exit, even when a descendant still
+    // owns the output streams. Sample the leader before doing anything to it.
+    if let Some(status) = child.try_wait()? {
+        return Ok(TaskExit::Natural(status));
+    }
+    if mode != StopMode::Signal && child.stdin.take().is_some() {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                return Ok(if acknowledged(mode, status) {
+                    TaskExit::Cancelled(status)
+                } else {
+                    TaskExit::Natural(status)
+                });
+            }
+            thread::sleep(POLL);
+        }
+    }
+    terminate(child, mode)
 }
 
 struct RunningTask {
@@ -172,7 +321,8 @@ struct RunningTask {
     started: Instant,
     output: Receiver<ConsoleLine>,
     cancel: Option<Sender<()>>,
-    monitor: Option<JoinHandle<io::Result<(ExitStatus, Duration)>>>,
+    monitor: Option<JoinHandle<io::Result<(TaskExit, Duration)>>>,
+    directory: Option<PathBuf>,
 }
 
 impl Drop for RunningTask {
@@ -186,10 +336,12 @@ impl Drop for RunningTask {
 }
 
 impl RunningTask {
-    fn cancel(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
+    fn cancel(&mut self) -> bool {
+        if self.cancel.as_ref().is_some_and(|tx| tx.send(()).is_ok()) {
+            self.cancel = None;
+            return true;
         }
+        false
     }
 
     fn from_command(
@@ -207,12 +359,23 @@ impl RunningTask {
         let (stderr, err_writer) = output_pair().map_err(start_error)?;
         #[cfg(unix)]
         command.process_group(0);
-        if review {
+        let mode = if review {
             command.env("PHOTOTOOL_REVIEW_PIPE", "1");
-        }
+            StopMode::Review
+        } else if Tool::from_crate_name(&label).is_some_and(worker::cooperative) {
+            command.env(worker::STOP_PIPE, "1");
+            StopMode::Worker
+        } else {
+            StopMode::Signal
+        };
+        #[cfg(unix)]
+        let readers = (
+            stdout.try_clone().map_err(start_error)?,
+            stderr.try_clone().map_err(start_error)?,
+        );
         let started = Instant::now();
         let mut child = command
-            .stdin(if review {
+            .stdin(if mode != StopMode::Signal {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -226,46 +389,25 @@ impl RunningTask {
         let (tx, output) = mpsc::channel();
         let (cancel, requests) = mpsc::channel();
         let monitor = thread::spawn(move || {
-            let status = thread::scope(|scope| {
-                let out = scope.spawn(|| pump_lines(&stdout, &tx, false));
-                let err = scope.spawn(|| pump_lines(&stderr, &tx, true));
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    requests.recv_timeout(Duration::from_millis(25))
-                {
-                    // Keep the process group cancellable while descendants still
-                    // hold the streams. A child may also close both before exiting.
-                    if out.is_finished()
-                        && err.is_finished()
-                        && let Some(status) = child.try_wait()?
-                    {
-                        return Ok(status);
-                    }
-                }
-
-                if review {
-                    // review.sh execs the GUI. Give it time to stop encoding,
-                    // remove its staging file and exit before forcing shutdown.
-                    drop(child.stdin.take());
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < deadline {
-                        if out.is_finished()
-                            && err.is_finished()
-                            && let Some(status) = child.try_wait()?
-                        {
-                            return Ok(status);
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                }
-                let result = terminate(&mut child);
-                #[cfg(unix)]
-                {
-                    let _ = stdout.shutdown(std::net::Shutdown::Read);
-                    let _ = stderr.shutdown(std::net::Shutdown::Read);
-                }
-                result
-            })?;
-            Ok((status, started.elapsed()))
+            let out_tx = tx.clone();
+            let out = thread::spawn(move || pump_lines(stdout, &out_tx, false));
+            let err = thread::spawn(move || pump_lines(stderr, &tx, true));
+            let result = wait_for_task(&mut child, requests, mode);
+            let elapsed = started.elapsed();
+            // A descendant can keep the streams open after the leader exits.
+            // Bound the final drain independently of the task's exit status.
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !(out.is_finished() && err.is_finished()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            #[cfg(unix)]
+            {
+                let _ = readers.0.shutdown(std::net::Shutdown::Read);
+                let _ = readers.1.shutdown(std::net::Shutdown::Read);
+                let _ = out.join();
+                let _ = err.join();
+            }
+            result.map(|exit| (exit, elapsed))
         });
 
         Ok(Self {
@@ -274,6 +416,7 @@ impl RunningTask {
             output,
             cancel: Some(cancel),
             monitor: Some(monitor),
+            directory: None,
         })
     }
 
@@ -285,13 +428,15 @@ impl RunningTask {
             .args(&args)
             .env(WORKER_ENV, tool.crate_name())
             .current_dir(&cwd);
-        Self::from_command(
+        let mut task = Self::from_command(
             command,
             tool.crate_name().to_owned(),
             &cwd,
             tool == Tool::PhotoReview,
         )
-        .map_err(UiMessage::FailedToStart)
+        .map_err(UiMessage::FailedToStart)?;
+        task.directory = output_directory(tool, &args, &cwd);
+        Ok(task)
     }
 
     fn spawn_script(
@@ -305,13 +450,19 @@ impl RunningTask {
             .unwrap_or("script");
         let mut command = Command::new("bash");
         command.arg(script).args(args).current_dir(&cwd);
-        Self::from_command(
+        let mut task = Self::from_command(
             command,
             format!("bash {name}"),
             &cwd,
             name == PipelineStage::Review.script_name(),
         )
-        .map_err(UiMessage::FailedToStart)
+        .map_err(UiMessage::FailedToStart)?;
+        task.directory = match name {
+            "flow.sh" => output_directory(Tool::PhotoFlow, args, &cwd),
+            "pick.sh" => std::path::absolute(cwd.join("rundata/picked")).ok(),
+            _ => None,
+        };
+        Ok(task)
     }
 }
 
@@ -350,6 +501,14 @@ pub struct PhototoolApp {
     task: Option<RunningTask>,
 }
 
+// Couple each editor's ID to the field it edits, independently of layout
+// order and translations. The enclosing page supplies the rest of the ID.
+macro_rules! field {
+    ($form:expr, $field:ident) => {
+        (stringify!($field), &mut $form.$field)
+    };
+}
+
 impl PhototoolApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         let mut app = Self::initial();
@@ -376,17 +535,47 @@ impl PhototoolApp {
         }
     }
 
+    fn worker_directory(&self) -> PathBuf {
+        if self.working_directory.trim().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from(self.working_directory.trim())
+        }
+    }
+
+    fn show_rate_paths(&self, ui: &mut egui::Ui, i18n: I18n, args: photo_rate::Args) {
+        if args.dry_run {
+            ui.label(i18n.text(Key::RatePreviewHint));
+        } else {
+            ui.colored_label(ui.visuals().warn_fg_color, i18n.text(Key::RateMoveWarning));
+        }
+        let cwd = self.worker_directory();
+        let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+        ui.label(format!(
+            "{}  {}",
+            i18n.text(Key::RateArchive),
+            cwd.join(args.output).display()
+        ));
+        egui::ScrollArea::vertical()
+            .max_height(64.0)
+            .show(ui, |ui| {
+                for path in args.paths {
+                    ui.label(format!(
+                        "{}  {}",
+                        i18n.text(Key::RateInput),
+                        cwd.join(path).display()
+                    ));
+                }
+            });
+    }
+
     fn start_task(&mut self) {
         if self.task.is_some() {
             return;
         }
         let tool = self.tool;
         let args = self.forms.args(tool);
-        let cwd = if self.working_directory.trim().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            PathBuf::from(self.working_directory.trim())
-        };
+        let cwd = self.worker_directory();
         let command_line = format!("$ {} {}", tool.crate_name(), args.join(" "));
         match RunningTask::spawn(tool, args, cwd) {
             Ok(task) => {
@@ -434,35 +623,32 @@ impl PhototoolApp {
     }
 
     fn drain_task_events(&mut self) {
-        let (monitor, label, cancelled) = {
+        let (monitor, label, directory) = {
             let Some(task) = &mut self.task else { return };
             // Check completion first so the final drain includes every console line.
             let monitor = task.monitor.take_if(|monitor| monitor.is_finished());
             self.console.extend(task.output.try_iter());
             let Some(monitor) = monitor else { return };
-            (monitor, task.label.clone(), task.cancel.is_none())
+            (monitor, task.label.clone(), task.directory.take())
         };
         let result = match monitor.join() {
             Ok(result) => result,
             Err(_) => {
-                self.fail(UiMessage::Key(Key::TaskMonitorPanicked));
+                self.fail(UiMessage::MonitorPanicked(label));
                 self.task = None;
                 return;
             }
         };
         match result {
-            Ok((_, elapsed)) if cancelled => {
-                self.status = RunStatus::Cancelled { elapsed };
-                self.console.push(ConsoleLine::Cancelled { label, elapsed });
-            }
-            Ok((status, elapsed)) => {
-                let code = status.code();
-                self.status = RunStatus::Finished { code, elapsed };
-                self.console.push(ConsoleLine::Exited {
+            Ok((exit, elapsed)) => {
+                let result = TaskResult {
                     label,
-                    exit: code,
+                    exit,
                     elapsed,
-                });
+                    directory,
+                };
+                self.status = RunStatus::Finished(result.clone());
+                self.console.push(ConsoleLine::Result(result));
             }
             Err(error) => {
                 self.fail(UiMessage::FailedToWait {
@@ -476,22 +662,22 @@ impl PhototoolApp {
 
     fn status_text(&self, i18n: I18n) -> (String, Color32) {
         if let Some(task) = &self.task {
+            let text = i18n.running(&task.label, task.started.elapsed(), task.cancel.is_none());
             return (
-                i18n.running(&task.label, task.started.elapsed(), task.cancel.is_none()),
+                with_directory(text, task.directory.as_deref(), i18n),
                 Color32::YELLOW,
             );
         }
         match &self.status {
             RunStatus::Idle => (i18n.text(Key::Idle).to_owned(), Color32::GRAY),
-            RunStatus::Finished { code, elapsed } => {
-                let color = if code == &Some(0) {
+            RunStatus::Finished(result) => {
+                let color = if result.exit.success() {
                     Color32::LIGHT_GREEN
                 } else {
                     Color32::LIGHT_RED
                 };
-                (i18n.finished(*code, *elapsed), color)
+                (result.render(i18n), color)
             }
-            RunStatus::Cancelled { elapsed } => (i18n.cancelled(*elapsed), Color32::LIGHT_RED),
             RunStatus::Failed { message } => (message.render(i18n), Color32::LIGHT_RED),
         }
     }
@@ -514,7 +700,12 @@ impl PhototoolApp {
 
         ui.heading(i18n.text(Key::PickHeading));
         ui.label(i18n.text(Key::PickDescription));
-        path_field(ui, i18n, Key::PickSources, &mut self.pipeline.pick_sources);
+        path_field(
+            ui,
+            i18n,
+            Key::PickSources,
+            field!(self.pipeline, pick_sources),
+        );
         let can_run = self.pipeline_root.is_some() && self.task.is_none();
         if ui
             .add_enabled(can_run, egui::Button::new(i18n.text(Key::RunPick)))
@@ -526,9 +717,14 @@ impl PhototoolApp {
 
         ui.heading(i18n.text(Key::FlowHeading));
         ui.label(i18n.text(Key::FlowDescription));
-        path_field(ui, i18n, Key::FlowInputs, &mut self.pipeline.flow_inputs);
-        text_field(ui, i18n, Key::RunOutput, &mut self.pipeline.flow_out);
-        jobs_field(ui, i18n, &mut self.pipeline.flow_jobs);
+        path_field(
+            ui,
+            i18n,
+            Key::FlowInputs,
+            field!(self.pipeline, flow_inputs),
+        );
+        text_field(ui, i18n, Key::RunOutput, field!(self.pipeline, flow_out));
+        text_field(ui, i18n, Key::Jobs, field!(self.pipeline, flow_jobs));
         checkbox(
             ui,
             i18n,
@@ -559,8 +755,24 @@ impl PhototoolApp {
 
         ui.heading(i18n.text(Key::ReviewHeading));
         ui.label(i18n.text(Key::ReviewDescription));
-        text_field(ui, i18n, Key::RunDirectory, &mut self.pipeline.review_run);
-        text_field(ui, i18n, Key::Destination, &mut self.pipeline.review_dest);
+        text_field(
+            ui,
+            i18n,
+            Key::RunDirectory,
+            field!(self.pipeline, review_run),
+        );
+        text_field(
+            ui,
+            i18n,
+            Key::Destination,
+            field!(self.pipeline, review_dest),
+        );
+        text_field(
+            ui,
+            i18n,
+            Key::ReviewStatePath,
+            field!(self.pipeline, review_state),
+        );
         let can_run = self.pipeline_root.is_some() && self.task.is_none();
         if ui
             .add_enabled(can_run, egui::Button::new(i18n.text(Key::RunReview)))
@@ -574,93 +786,105 @@ impl PhototoolApp {
         match self.tool {
             Tool::ArwFocus => {
                 let form = &mut self.forms.arw_focus;
-                path_field(ui, i18n, Key::InputRawPaths, &mut form.paths);
-                text_field(ui, i18n, Key::Tolerance, &mut form.tol);
-                text_field(ui, i18n, Key::ScrfdScore, &mut form.score);
-                text_field(ui, i18n, Key::ModelFile, &mut form.model);
+                path_field(ui, i18n, Key::InputRawPaths, field!(form, paths));
+                text_field(ui, i18n, Key::Tolerance, field!(form, tol));
+                text_field(ui, i18n, Key::ScrfdScore, field!(form, score));
+                text_field(ui, i18n, Key::ModelFile, field!(form, model));
                 checkbox(ui, i18n, Key::Verbose, &mut form.verbose);
                 checkbox(ui, i18n, Key::RealRawDevelopment, &mut form.raw);
-                text_field(ui, i18n, Key::DevelopRecipe, &mut form.develop_recipe);
+                text_field(ui, i18n, Key::DevelopRecipe, field!(form, develop_recipe));
             }
             Tool::CpDedup => {
                 let form = &mut self.forms.cp_dedup;
-                path_field(ui, i18n, Key::SourcesDestination, &mut form.paths);
+                path_field(ui, i18n, Key::SourcesDestination, field!(form, paths));
                 checkbox(ui, i18n, Key::Verbose, &mut form.verbose);
             }
             Tool::PhotoDevelop => {
                 let form = &mut self.forms.photo_develop;
-                path_field(ui, i18n, Key::InputRawPaths, &mut form.inputs);
-                text_field(ui, i18n, Key::OutputDirectory, &mut form.output);
-                text_field(ui, i18n, Key::RecipeJson, &mut form.recipe);
-                text_field(ui, i18n, Key::JpegQuality, &mut form.quality);
+                path_field(ui, i18n, Key::InputRawPaths, field!(form, inputs));
+                text_field(ui, i18n, Key::OutputDirectory, field!(form, output));
+                text_field(ui, i18n, Key::RecipeJson, field!(form, recipe));
+                text_field(ui, i18n, Key::JpegQuality, field!(form, quality));
                 checkbox(ui, i18n, Key::DryRun, &mut form.dry_run);
                 checkbox(ui, i18n, Key::Verbose, &mut form.verbose);
                 checkbox(ui, i18n, Key::StatsJsonOnly, &mut form.stats);
             }
             Tool::PhotoRate => {
                 let form = &mut self.forms.photo_rate;
-                path_field(ui, i18n, Key::InputRawJpeg, &mut form.paths);
-                text_field(ui, i18n, Key::OutputDirectory, &mut form.output);
-                text_field(ui, i18n, Key::NimaModel, &mut form.model);
+                path_field(ui, i18n, Key::InputRawJpeg, field!(form, paths));
+                text_field(ui, i18n, Key::OutputDirectory, field!(form, output));
+                text_field(ui, i18n, Key::NimaModel, field!(form, model));
                 checkbox(ui, i18n, Key::DryRun, &mut form.dry_run);
                 checkbox(ui, i18n, Key::NoScorePrefix, &mut form.no_prefix);
                 checkbox(ui, i18n, Key::Verbose, &mut form.verbose);
                 checkbox(ui, i18n, Key::RealRawDevelopment, &mut form.raw);
-                text_field(ui, i18n, Key::DevelopRecipe, &mut form.develop_recipe);
+                text_field(ui, i18n, Key::DevelopRecipe, field!(form, develop_recipe));
             }
             Tool::PhotoRetouch => {
                 let form = &mut self.forms.photo_retouch;
-                path_field(ui, i18n, Key::InputRawJpeg, &mut form.paths);
-                text_field(ui, i18n, Key::OutputDirectory, &mut form.output);
-                text_field(ui, i18n, Key::NimaModel, &mut form.model);
-                text_field(ui, i18n, Key::Beauty, &mut form.beauty);
+                path_field(ui, i18n, Key::InputRawJpeg, field!(form, paths));
+                text_field(ui, i18n, Key::OutputDirectory, field!(form, output));
+                text_field(ui, i18n, Key::NimaModel, field!(form, model));
+                text_field(ui, i18n, Key::Beauty, field!(form, beauty));
                 checkbox(ui, i18n, Key::FaceWhiteBalance, &mut form.face_wb);
-                text_field(ui, i18n, Key::Eyes, &mut form.eyes);
-                text_field(ui, i18n, Key::Background, &mut form.background);
-                text_field(ui, i18n, Key::Alpha, &mut form.alpha);
-                text_field(ui, i18n, Key::ReportJsonl, &mut form.report_jsonl);
+                text_field(ui, i18n, Key::Eyes, field!(form, eyes));
+                text_field(ui, i18n, Key::Background, field!(form, background));
+                text_field(ui, i18n, Key::Alpha, field!(form, alpha));
+                text_field(ui, i18n, Key::ReportJsonl, field!(form, report_jsonl));
                 checkbox(ui, i18n, Key::DryRun, &mut form.dry_run);
                 checkbox(ui, i18n, Key::Verbose, &mut form.verbose);
                 checkbox(ui, i18n, Key::RealRawDevelopment, &mut form.raw);
-                text_field(ui, i18n, Key::DevelopRecipe, &mut form.develop_recipe);
+                text_field(ui, i18n, Key::DevelopRecipe, field!(form, develop_recipe));
                 checkbox(ui, i18n, Key::SaveRecipe, &mut form.save_recipe);
             }
             Tool::PhotoFlow => {
                 let form = &mut self.forms.photo_flow;
-                path_field(ui, i18n, Key::InputRawJpeg, &mut form.paths);
-                text_field(ui, i18n, Key::RunOutputDirectory, &mut form.out);
-                jobs_field(ui, i18n, &mut form.jobs);
+                path_field(ui, i18n, Key::InputRawJpeg, field!(form, paths));
+                text_field(ui, i18n, Key::RunOutputDirectory, field!(form, out));
+                text_field(ui, i18n, Key::Jobs, field!(form, jobs));
                 force_checkbox(ui, i18n, &mut form.force);
                 checkbox(ui, i18n, Key::RealRawDevelopment, &mut form.raw);
-                text_field(ui, i18n, Key::DevelopRecipe, &mut form.develop_recipe);
-                text_field(ui, i18n, Key::Alpha, &mut form.alpha);
-                text_field(ui, i18n, Key::Beauty, &mut form.beauty);
+                text_field(ui, i18n, Key::DevelopRecipe, field!(form, develop_recipe));
+                text_field(ui, i18n, Key::Alpha, field!(form, alpha));
+                text_field(ui, i18n, Key::Beauty, field!(form, beauty));
                 checkbox(ui, i18n, Key::FaceWhiteBalance, &mut form.face_wb);
-                text_field(ui, i18n, Key::Eyes, &mut form.eyes);
-                text_field(ui, i18n, Key::Background, &mut form.background);
-                text_field(ui, i18n, Key::NimaModel, &mut form.model);
+                text_field(ui, i18n, Key::Eyes, field!(form, eyes));
+                text_field(ui, i18n, Key::Background, field!(form, background));
+                text_field(ui, i18n, Key::NimaModel, field!(form, model));
             }
             Tool::PhotoReview => {
                 let form = &mut self.forms.photo_review;
-                text_field(ui, i18n, Key::PhotoFlowRunDirectory, &mut form.run_dir);
-                text_field(ui, i18n, Key::ReviewDestination, &mut form.dest);
+                text_field(ui, i18n, Key::PhotoFlowRunDirectory, field!(form, run_dir));
+                text_field(ui, i18n, Key::ReviewDestination, field!(form, dest));
+                text_field(ui, i18n, Key::ReviewStatePath, field!(form, state));
                 ui.label(i18n.text(Key::ReviewFormDescription));
             }
         }
     }
 }
 
-fn text_field(ui: &mut egui::Ui, i18n: I18n, key: Key, value: &mut String) {
+fn text_field(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    key: Key,
+    (field, value): (&'static str, &mut String),
+) {
     ui.horizontal(|ui| {
         ui.label(i18n.text(key));
-        ui.text_edit_singleline(value);
+        ui.add(egui::TextEdit::singleline(value).id_salt(field));
     });
 }
 
-fn path_field(ui: &mut egui::Ui, i18n: I18n, key: Key, value: &mut String) {
+fn path_field(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    key: Key,
+    (field, value): (&'static str, &mut String),
+) {
     ui.label(i18n.text(key));
     ui.add(
         egui::TextEdit::multiline(value)
+            .id_salt(field)
             .desired_rows(3)
             .desired_width(f32::INFINITY)
             .font(egui::TextStyle::Monospace),
@@ -669,10 +893,6 @@ fn path_field(ui: &mut egui::Ui, i18n: I18n, key: Key, value: &mut String) {
 
 fn checkbox(ui: &mut egui::Ui, i18n: I18n, key: Key, value: &mut bool) {
     ui.checkbox(value, i18n.text(key));
-}
-
-fn jobs_field(ui: &mut egui::Ui, i18n: I18n, jobs: &mut String) {
-    text_field(ui, i18n, Key::Jobs, jobs);
 }
 
 fn force_checkbox(ui: &mut egui::Ui, i18n: I18n, force: &mut bool) {
@@ -709,6 +929,7 @@ impl App for PhototoolApp {
                 ui.label(i18n.text(Key::WorkingDirectory));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.working_directory)
+                        .id_salt("working_directory")
                         .desired_width(520.0)
                         .font(egui::TextStyle::Monospace),
                 );
@@ -733,12 +954,34 @@ impl App for PhototoolApp {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            // Let the worker's parser expand blank paths and determine whether
+            // it will actually move files, even for inputs starting with '-'.
+            let rating = !self.show_pipeline && self.tool == Tool::PhotoRate;
+            let rate_args = if rating {
+                let argv = std::iter::once(self.tool.crate_name().to_owned())
+                    .chain(self.forms.photo_rate.args());
+                photo_rate::Args::try_parse_from(argv).ok()
+            } else {
+                None
+            };
+            ui.horizontal_wrapped(|ui| {
                 let running = self.task.is_some();
                 if self.show_pipeline {
                     ui.label(i18n.text(Key::RunPipelineStageBelow));
                 } else {
-                    let label = i18n.run_tool(self.tool.crate_name());
+                    let label = if rating {
+                        let preview = rate_args
+                            .as_ref()
+                            .map_or(self.forms.photo_rate.dry_run, |a| a.dry_run);
+                        i18n.text(if preview {
+                            Key::RatePreview
+                        } else {
+                            Key::RateMove
+                        })
+                        .to_owned()
+                    } else {
+                        i18n.run_tool(self.tool.crate_name())
+                    };
                     if ui.add_enabled(!running, egui::Button::new(label)).clicked() {
                         self.start_task();
                     }
@@ -758,6 +1001,11 @@ impl App for PhototoolApp {
                 let (status, color) = self.status_text(i18n);
                 ui.colored_label(color, status);
             });
+            if let Some(args) = rate_args {
+                self.show_rate_paths(ui, i18n, args);
+            } else if rating {
+                ui.label(i18n.text(Key::RateInvalidOptions));
+            }
         });
 
         egui::Panel::bottom("phototool_console")
@@ -789,9 +1037,9 @@ impl App for PhototoolApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let i18n = I18n::new(self.lang);
                 if self.show_pipeline {
-                    self.draw_pipeline(ui, i18n);
+                    ui.push_id("pipeline", |ui| self.draw_pipeline(ui, i18n));
                 } else {
-                    self.draw_form(ui, i18n);
+                    ui.push_id(self.tool.crate_name(), |ui| self.draw_form(ui, i18n));
                 }
             });
         });
@@ -822,6 +1070,255 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use egui::{
+        Event, Modifiers,
+        accesskit::{self, TreeUpdate},
+    };
+
+    fn launcher_frame(
+        ctx: &egui::Context,
+        app: &mut PhototoolApp,
+        events: Vec<Event>,
+    ) -> TreeUpdate {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 1100.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut Frame::_new_kittest()));
+        output.textures_delta.clear();
+        output.platform_output.accesskit_update.unwrap()
+    }
+
+    fn click_widget(
+        ctx: &egui::Context,
+        app: &mut PhototoolApp,
+        matches: impl Fn(&accesskit::Node) -> bool,
+    ) {
+        let tree = launcher_frame(ctx, app, vec![]);
+        let rect = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| matches(node))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let pos = egui::pos2(
+            (rect.x0 + rect.x1) as f32 / 2.,
+            (rect.y0 + rect.y1) as f32 / 2.,
+        );
+        for pressed in [true, false] {
+            launcher_frame(
+                ctx,
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn every_form_has_distinct_language_independent_editor_ids() {
+        use std::collections::HashSet;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = PhototoolApp::initial();
+        let mut seen = HashSet::new();
+        let mut working_dir = None;
+        for page in std::iter::once(None).chain(Tool::ALL.map(Some)) {
+            app.show_pipeline = page.is_none();
+            if let Some(tool) = page {
+                app.tool = tool;
+            }
+            let [zh, en] = Lang::ALL.map(|lang| {
+                app.lang = lang;
+                let tree = launcher_frame(&ctx, &mut app, vec![]);
+                tree.nodes
+                    .into_iter()
+                    .filter(|(_, n)| {
+                        matches!(
+                            n.role(),
+                            accesskit::Role::MultilineTextInput | accesskit::Role::TextInput
+                        )
+                    })
+                    .map(|(id, n)| (n.bounds().unwrap().y0 as i32, id))
+                    .collect::<Vec<_>>()
+            });
+            let ids = |nodes: &[(i32, accesskit::NodeId)]| {
+                nodes.iter().map(|&(_, id)| id).collect::<HashSet<_>>()
+            };
+            assert_eq!(ids(&zh), ids(&en));
+            let top = zh.iter().min_by_key(|(y, _)| y).unwrap().1;
+            assert_eq!(*working_dir.get_or_insert(top), top);
+            for (_, id) in zh {
+                if id != top {
+                    assert!(seen.insert(id), "reused editor ID on {page:?}");
+                }
+            }
+        }
+        assert_eq!(seen.len(), 42);
+    }
+
+    #[test]
+    fn path_edits_selection_and_history_stay_with_their_form_across_tabs_and_languages() {
+        use egui::Key::{A, ArrowLeft, Z};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = PhototoolApp::initial();
+        app.forms.photo_retouch.paths = "originals".into();
+        app.forms.photo_rate.paths = "rate_only".into();
+        launcher_frame(&ctx, &mut app, vec![]);
+        let tab = |app: &mut PhototoolApp, tool: Tool| {
+            click_widget(&ctx, app, |node| node.label() == Some(tool.crate_name()));
+            assert_eq!((app.show_pipeline, app.tool), (false, tool));
+        };
+        let focus_path = |app: &mut PhototoolApp| {
+            click_widget(&ctx, app, |node| {
+                node.role() == accesskit::Role::MultilineTextInput
+            });
+            ctx.memory(|m| m.focused().unwrap())
+        };
+        let press = |app: &mut PhototoolApp, key, modifiers| {
+            let events = [true, false].map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+            launcher_frame(&ctx, app, events.into());
+        };
+        let selection = |id| {
+            let range = egui::TextEdit::load_state(&ctx, id)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .as_sorted_char_range();
+            range.start.0..range.end.0
+        };
+        tab(&mut app, Tool::PhotoRetouch);
+        let retouch = focus_path(&mut app);
+        press(&mut app, A, Modifiers::COMMAND);
+        assert_eq!(selection(retouch), 0..9);
+        launcher_frame(&ctx, &mut app, vec![Event::Text("retouched".into())]);
+
+        tab(&mut app, Tool::PhotoRate);
+        let rate = focus_path(&mut app);
+        assert_ne!(retouch, rate);
+        press(&mut app, Z, Modifiers::COMMAND);
+        assert_eq!(app.forms.photo_rate.paths, "rate_only");
+        press(&mut app, A, Modifiers::COMMAND);
+        launcher_frame(&ctx, &mut app, vec![Event::Text("归档".into())]);
+        press(&mut app, ArrowLeft, Modifiers::SHIFT);
+        assert_eq!(selection(rate), 1..2);
+        assert_eq!(selection(retouch), 9..9);
+        app.lang = Lang::English;
+        let tree = launcher_frame(&ctx, &mut app, vec![]);
+        assert_eq!(tree.focus, rate.accesskit_id());
+        assert_eq!(selection(rate), 1..2);
+        press(&mut app, Z, Modifiers::COMMAND);
+        assert_eq!(app.forms.photo_rate.paths, "rate_only");
+        assert_eq!(app.forms.photo_retouch.paths, "retouched");
+        tab(&mut app, Tool::PhotoRetouch);
+        assert_eq!(focus_path(&mut app), retouch);
+        press(&mut app, Z, Modifiers::COMMAND);
+        assert_eq!(app.forms.photo_retouch.paths, "originals");
+        tab(&mut app, Tool::PhotoRate);
+        ctx.memory_mut(|m| m.request_focus(rate));
+        press(&mut app, Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(app.forms.photo_rate.paths, "归档");
+        assert_eq!(selection(rate), 1..2);
+        assert_eq!(app.forms.photo_retouch.paths, "originals");
+    }
+
+    #[test]
+    fn rate_preview_and_move_show_worker_paths_and_consequences_in_both_languages() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = PhototoolApp::initial();
+        app.show_pipeline = false;
+        app.tool = Tool::PhotoRate;
+        let cwd = std::env::current_dir().unwrap().join("photos");
+        app.working_directory = cwd.display().to_string();
+        assert!(!app.forms.photo_rate.dry_run);
+        for lang in Lang::ALL {
+            app.lang = lang;
+            let t = I18n::new(lang);
+            for dry_run in [false, true] {
+                app.forms.photo_rate.dry_run = dry_run;
+                app.forms.photo_rate.output.clear();
+                app.forms.photo_rate.paths = " \n".into();
+                let tree = launcher_frame(&ctx, &mut app, vec![]);
+                for (button, hint, shown) in [
+                    (Key::RateMove, Key::RateMoveWarning, !dry_run),
+                    (Key::RatePreview, Key::RatePreviewHint, dry_run),
+                ] {
+                    assert_eq!(
+                        tree.nodes
+                            .iter()
+                            .any(|(_, n)| n.label() == Some(t.text(button))),
+                        shown
+                    );
+                    assert_eq!(
+                        tree.nodes
+                            .iter()
+                            .any(|(_, n)| n.value() == Some(t.text(hint))),
+                        shown
+                    );
+                    assert_ne!(
+                        I18n::default().text(button),
+                        I18n::new(Lang::English).text(button)
+                    );
+                    assert_ne!(
+                        I18n::default().text(hint),
+                        I18n::new(Lang::English).text(hint)
+                    );
+                }
+                let check = |tree: &TreeUpdate, key, path: &str| {
+                    let expected = format!("{}  {}", t.text(key), cwd.join(path).display());
+                    assert!(
+                        tree.nodes.iter().any(|(_, n)| n.value() == Some(&expected)),
+                        "{expected}"
+                    );
+                };
+                check(&tree, Key::RateInput, "rundata/picked");
+                check(&tree, Key::RateArchive, "rundata/rated");
+                app.forms.photo_rate.paths = " card 1 \n /other/file.jpg ".into();
+                app.forms.photo_rate.output = " sorted ".into();
+                let tree = launcher_frame(&ctx, &mut app, vec![]);
+                check(&tree, Key::RateInput, "card 1");
+                check(&tree, Key::RateInput, "/other/file.jpg");
+                check(&tree, Key::RateArchive, "sorted");
+            }
+            // A literal "--" ends option parsing. Do not promise a dry run
+            // when clap would treat the subsequent -n as an input path.
+            app.forms.photo_rate.paths = "album\n--".into();
+            let tree = launcher_frame(&ctx, &mut app, vec![]);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(t.text(Key::RateMove)))
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.value() == Some(t.text(Key::RateMoveWarning)))
+            );
+        }
+    }
 
     fn line_text(line: &ConsoleLine) -> String {
         line.render(I18n::new(Lang::English))
@@ -914,22 +1411,156 @@ mod tests {
                 .iter()
                 .any(|line| line_text(line) == "err" && line_is_stderr(line))
         );
-        let RunStatus::Finished {
-            code: Some(7),
-            elapsed,
-        } = app.status
-        else {
-            panic!("unexpected result: {:?}", app.status);
-        };
         let i18n = I18n::new(Lang::English);
-        let duration = i18n.duration(elapsed);
+        let text = app.status_text(i18n).0;
+        assert!(text.starts_with("Failed bash flow.sh (exit 7,"), "{text}");
+        assert_eq!(line_text(app.console.last().unwrap()), format!("[{text}]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_cancel_cannot_hide_natural_exit_before_event_drain() {
+        let dir = TestDir::new("late");
+        for (script, zh, en) in [
+            (
+                "exit 0",
+                "已完成 bash flow.sh (退出码 0",
+                "Completed bash flow.sh (exit 0",
+            ),
+            (
+                "exit 7",
+                "执行失败 bash flow.sh (退出码 7",
+                "Failed bash flow.sh (exit 7",
+            ),
+            (
+                "exit 1",
+                "执行失败 bash flow.sh (退出码 1",
+                "Failed bash flow.sh (exit 1",
+            ),
+            (
+                "kill -TERM $$",
+                "执行失败 bash flow.sh (信号 15",
+                "Failed bash flow.sh (signal 15",
+            ),
+        ] {
+            std::fs::write(dir.0.join("flow.sh"), format!("echo finished\n{script}\n")).unwrap();
+            let mut app = PhototoolApp::initial();
+            app.pipeline_root = Some(dir.0.clone());
+            app.start_pipeline(PipelineStage::Flow);
+            let task = app.task.as_mut().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !task.monitor.as_ref().unwrap().is_finished() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            // No GUI event poll between natural exit and the user's click.
+            assert!(!task.cancel());
+            assert!(task.cancel.is_some());
+            app.show_pipeline = false;
+            app.tool = Tool::PhotoReview;
+            app.drain_task_events();
+            for (lang, expected) in [(Lang::ZhCn, zh), (Lang::English, en)] {
+                app.lang = lang;
+                let i18n = I18n::new(app.lang);
+                let text = app.status_text(i18n).0;
+                assert!(text.starts_with(expected), "{text}");
+                assert_eq!(
+                    app.console.last().unwrap().render(i18n),
+                    format!("[{text}]")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_must_acknowledge_stop_and_keeps_its_own_name_and_directory() {
+        let dir = TestDir::new("ack");
+        for (code, expected) in [
+            (0, "已完成"),
+            (1, "部分失败"),
+            (2, "执行失败"),
+            (7, "执行失败"),
+            (130, "已取消"),
+        ] {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", &format!(r#"test "$PHOTOTOOL_STOP_PIPE" = 1 || exit 3; echo ready; read -r line; exit {code}"#)]);
+            let mut task =
+                RunningTask::from_command(cmd, "photo-rate".into(), &dir.0, false).unwrap();
+            task.directory =
+                output_directory(Tool::PhotoRate, &["-o".into(), "my rated".into()], &dir.0);
+            let mut app = PhototoolApp::initial();
+            app.task = Some(task);
+            wait_until(&mut app, |app| {
+                app.console.iter().any(|line| line_text(line) == "ready")
+            });
+            assert!(app.task.as_mut().unwrap().cancel());
+            assert!(
+                app.status_text(I18n::default())
+                    .0
+                    .starts_with("正在停止 photo-rate")
+            );
+            app.tool = Tool::PhotoDevelop;
+            app.forms.photo_rate.output = "unrelated".into();
+            app.working_directory = "/edited".into();
+            wait_until(&mut app, |app| app.task.is_none());
+            let text = app.status_text(I18n::default()).0;
+            assert!(
+                text.starts_with(&format!("{expected} photo-rate (退出码 {code},")),
+                "{text}"
+            );
+            assert!(text.contains("已发布的文件保留") == (code == 130));
+            assert!(
+                text.ends_with(&dir.0.join("my rated").display().to_string()),
+                "{text}"
+            );
+            let mut en = I18n::new(Lang::English);
+            assert!(app.status_text(en).0.contains("photo-rate"));
+            en.lang = Lang::ZhCn;
+            assert_eq!(app.status_text(en).0, text);
+        }
+    }
+
+    #[test]
+    fn directories_use_cli_defaults_and_skip_previews() {
+        let cwd = std::env::current_dir().unwrap();
+        for (tool, name) in [
+            (Tool::PhotoDevelop, "developed"),
+            (Tool::PhotoRetouch, "retouched"),
+            (Tool::PhotoRate, "rated"),
+        ] {
+            assert_eq!(
+                output_directory(tool, &[], &cwd),
+                Some(cwd.join("rundata").join(name))
+            );
+            assert_eq!(output_directory(tool, &["-n".into()], &cwd), None);
+        }
         assert_eq!(
-            app.status_text(i18n).0,
-            format!("Finished (exit 7) ({duration})")
+            output_directory(Tool::PhotoDevelop, &["--stats".into()], &cwd),
+            None
         );
         assert_eq!(
-            line_text(app.console.last().unwrap()),
-            format!("[bash flow.sh exited: 7] ({duration})")
+            output_directory(Tool::PhotoFlow, &["--new-out".into()], &cwd),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_output_stream_does_not_delay_exit_or_change_its_code() {
+        let dir = TestDir::new("streams");
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "sleep 3 & echo leader; exit 7"]);
+        let mut app = PhototoolApp::initial();
+        let started = Instant::now();
+        app.task = Some(RunningTask::from_command(cmd, "probe".into(), &dir.0, false).unwrap());
+        wait_until(&mut app, |app| app.task.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(app.console.iter().any(|line| line_text(line) == "leader"));
+        assert!(
+            app.status_text(I18n::default())
+                .0
+                .contains("执行失败 probe (退出码 7")
         );
     }
 
@@ -1002,20 +1633,17 @@ mod tests {
         let started = task.started;
         task.cancel();
         task.cancel();
-        assert!(app.status_text(i18n).0.starts_with("Cancelling "));
+        assert!(app.status_text(i18n).0.starts_with("Stopping "));
         app.start_pipeline(PipelineStage::Flow);
         assert_eq!(app.task.as_ref().unwrap().started, started);
 
         wait_until(&mut app, |app| app.task.is_none());
-        let RunStatus::Cancelled { elapsed } = app.status else {
-            panic!("unexpected result: {:?}", app.status);
-        };
-        let duration = i18n.duration(elapsed);
-        assert_eq!(app.status_text(i18n).0, format!("Cancelled ({duration})"));
-        assert_eq!(
-            line_text(app.console.last().unwrap()),
-            format!("[Cancelled bash flow.sh] ({duration})")
+        let text = app.status_text(i18n).0;
+        assert!(
+            text.starts_with("Cancelled bash flow.sh (exit 0,"),
+            "{text}"
         );
+        assert_eq!(line_text(app.console.last().unwrap()), format!("[{text}]"));
         assert_stopped(sleeper);
 
         std::fs::write(&script, "exit 0\n").unwrap();
@@ -1023,7 +1651,7 @@ mod tests {
         wait_until(&mut app, |app| app.task.is_none());
         assert!(matches!(
             app.status,
-            RunStatus::Finished { code: Some(0), .. }
+            RunStatus::Finished(ref result) if result.exit.success()
         ));
     }
 
@@ -1049,25 +1677,60 @@ mod tests {
         assert!(!dir.0.join("cleaned").exists());
         app.task.as_mut().unwrap().cancel();
         wait_until(&mut app, |app| app.task.is_none());
-        assert!(matches!(app.status, RunStatus::Cancelled { .. }));
+        assert!(matches!(
+            app.status,
+            RunStatus::Finished(TaskResult {
+                exit: TaskExit::Cancelled(_),
+                ..
+            })
+        ));
         assert!(dir.0.join("cleaned").is_file());
     }
 
     #[cfg(unix)]
     #[test]
-    fn cancel_forces_a_worker_that_ignores_term_to_exit() {
+    fn a_script_that_fails_while_stopping_keeps_its_failure() {
+        let dir = TestDir::new("cancel-error");
+        let mut command = Command::new("bash");
+        command.args(["-c", "trap 'exit 7' TERM; echo ready; sleep 30 & wait"]);
+        let mut app = PhototoolApp::initial();
+        app.task =
+            Some(RunningTask::from_command(command, "script".into(), &dir.0, false).unwrap());
+        wait_until(&mut app, |app| {
+            app.console.iter().any(|line| line_text(line) == "ready")
+        });
+        assert!(app.task.as_mut().unwrap().cancel());
+        wait_until(&mut app, |app| app.task.is_none());
+        assert!(
+            app.status_text(I18n::default())
+                .0
+                .contains("执行失败 script (退出码 7")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_forces_a_worker_that_ignores_pipe_and_term_to_exit() {
         let dir = TestDir::new("force");
         let mut command = Command::new("bash");
         command
             .current_dir(&dir.0)
             .args(["-c", "trap '' TERM; echo ready; exec sleep 30"]);
         let mut app = PhototoolApp::initial();
-        app.task = Some(RunningTask::from_command(command, "probe".into(), &dir.0, false).unwrap());
+        app.task = Some(
+            RunningTask::from_command(command, "photo-retouch".into(), &dir.0, false).unwrap(),
+        );
         wait_until(&mut app, |app| {
             app.console.iter().any(|line| line_text(line) == "ready")
         });
-        app.task.as_mut().unwrap().cancel();
+        let requested = Instant::now();
+        assert!(app.task.as_mut().unwrap().cancel());
         wait_until(&mut app, |app| app.task.is_none());
-        assert!(matches!(app.status, RunStatus::Cancelled { .. }));
+        assert!(requested.elapsed() >= STOP_TIMEOUT);
+        assert!(
+            app.status_text(I18n::default())
+                .0
+                .contains("已取消 photo-retouch (信号 9")
+        );
     }
 }

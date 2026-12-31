@@ -3,9 +3,9 @@
 //! 读取 JPEG 或 RAW 内嵌 JPEG 预览，按固定四档强度生成候选，用 NIMA 选择
 //! 分数最高的候选，最后把同一套参数应用到全尺寸图并写出 JPEG。
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::process::Command;
@@ -13,18 +13,18 @@ use std::process::Command;
 use crate::{
     ALPHAS, Candidate, RECIPE_VERSION, RetouchParams, RetouchRecipe, Scorer, apply_auto,
     apply_portrait_effects, apply_white_balance, beautify, derive_params, face_white_balance_gains,
-    make_candidates, proxy_image, select_best, unique_target, unique_target_with_recipe,
-    write_jpeg,
+    make_candidates, proxy_image, select_best, stage_jpeg, unique_target,
+    unique_target_with_recipe,
 };
 use anyhow::{Context, Result, bail};
 use arw_focus::detect::{Detector, Face};
 use arw_focus::{apply_orientation, parse_raw};
 use clap::Parser;
 use image::{DynamicImage, ImageDecoder, ImageFormat, RgbImage};
-use photo_develop::{DevelopRecipe, develop_file};
+use photo_develop::publication::{Pending, ReadyFile, StagedFile};
+use photo_develop::{DevelopRecipe, develop_file, stop};
 use photo_rate::model::AestheticModel;
 use serde::Serialize;
-use walkdir::WalkDir;
 
 const DEFAULT_INPUT: &str = "rundata/picked";
 const DEFAULT_OUTPUT: &str = "rundata/retouched";
@@ -42,7 +42,7 @@ const GROUP_SEPARATOR: char = '\u{1f}';
     version,
     about = "用 NIMA 引导的确定性自动修图，读入 JPEG / RAW 预览，输出修好的 JPEG",
     long_about = "读取 JPEG（.jpg/.jpeg）或 RAW（.arw/.cr2/.cr3）的内嵌 JPEG 预览，按固定四档强度生成确定性修图候选，用 NIMA 期望分选择最优候选，再把同一套参数应用到全尺寸图像并写出 JPEG。\n\n同一个 stem 的 RAW 与 JPG 会成组处理：默认优先用 JPG，没有可读 JPG 时使用 RAW 内嵌预览；加 --raw 后改为优先用 photo-develop 解码真实传感器数据并显影，检测、NIMA 和最终修图都使用该全分辨率图。每组输出一张 JPEG。默认输入当前目录的 rundata/picked/，默认输出到 rundata/retouched/。输出名为 <原stem>_retouched.jpg，重名自动加 _1、_2，绝不覆盖已有文件。\n\n统计和 NIMA 评分使用最长边不超过 512 的代理图；最终修图应用到全尺寸图。默认启用强度 0.5 的基础美颜：启用人像效果时，默认从检测到的人脸皮肤估计白平衡并把 RGB 增益应用到整图（可用 --no-face-wb 单独关闭），再在皮肤区域做磨皮和轻微提亮；美颜本身不改变眼睛、眉毛、嘴部和区域外像素，白平衡则会影响整图；三者都为 0 时不检测人脸也不做白平衡。可用 --beauty 0 关闭，也可指定 0.0..=1.0。可另加 --eyes 0.0..=1.0 对五点关键点眼周轻微提亮，加 --background 0.0..=1.0 用人脸区域启发式压暗背景；两者默认关闭，--background 不是精确抠图。默认不读取/显影 RAW 传感器数据；只有 --raw 才启用真实 RAW 显影。不进行液化或生成像素。\n\n--alpha 可手动固定全局 auto 强度，跳过 NIMA 自动选档且不加载 NIMA 模型；--save-recipe 在每次成功输出 JPEG 时写出同名 JSON 配方（version 2，读取兼容 version 1），记录完整显影参数、alpha、beauty、人脸白平衡开关、eyes、background 与是否自动选档，便于回放。以上均为显式开关，默认行为不变。",
-    after_help = "示例：\n  photo-retouch                              # 处理 ./rundata/picked，写到 ./rundata/retouched\n  photo-retouch rundata/picked -o /tmp/retouched -v  # 查看 4 个候选分和参数\n  photo-retouch a.ARW b.JPG -n               # 只评分和打印计划，不创建目录\n  photo-retouch photos --model /path/to/nima.onnx\n  photo-retouch rundata/picked --raw --develop-recipe develop.json --save-recipe\n  photo-retouch rundata/picked --raw --develop-recipe develop.json --alpha 0.75 --beauty 0.5 --eyes 0.6 --background 0.4\n\n退出码：0 全部成功；1 有单组读取/评分/写入失败（其余继续处理）；2 参数错误或全局初始化失败。"
+    after_help = "示例：\n  photo-retouch                              # 处理 ./rundata/picked，写到 ./rundata/retouched\n  photo-retouch rundata/picked -o /tmp/retouched -v  # 查看 4 个候选分和参数\n  photo-retouch a.ARW b.JPG -n               # 只评分和打印计划，不创建目录\n  photo-retouch photos --model /path/to/nima.onnx\n  photo-retouch rundata/picked --raw --develop-recipe develop.json --save-recipe\n  photo-retouch rundata/picked --raw --develop-recipe develop.json --alpha 0.75 --beauty 0.5 --eyes 0.6 --background 0.4\n\n退出码：0 全部成功；1 有单组读取/评分/写入失败（其余继续处理）；2 参数错误或全局初始化失败；130 已取消，已发布的文件保留。"
 )]
 pub struct Args {
     /// 输入 RAW / JPEG 文件或目录（递归；支持 .arw/.cr2/.cr3/.jpg/.jpeg；默认 rundata/picked）
@@ -155,10 +155,12 @@ fn portrait_needed(args: &Args) -> bool {
     args.eyes > 0.0 || args.background > 0.0
 }
 
-#[derive(Debug)]
-struct Group {
-    files: Vec<PathBuf>,
-}
+#[path = "../../shared/flow_preview.rs"]
+mod preview;
+use preview::PixelSource;
+#[path = "../../shared/retouch_inputs.rs"]
+mod inputs;
+use inputs::{Group, jpg_extension, raw_extension};
 
 fn emit_faces(index: usize, faces: &[Face]) {
     println!("G\t{index}\t{}", faces.len());
@@ -191,6 +193,9 @@ fn detection_worker() -> Result<u8> {
         .collect();
     let mut detector = Detector::new(None).context("加载人脸检测模型失败")?;
     for (index, manifest) in manifests.iter().enumerate() {
+        if stop::requested() {
+            return Ok(stop::CANCELLED);
+        }
         let files: Vec<PathBuf> = manifest
             .split(GROUP_SEPARATOR)
             .filter(|path| !path.is_empty())
@@ -198,7 +203,7 @@ fn detection_worker() -> Result<u8> {
             .collect();
         let group = Group { files };
         match load_group_image_mode(&group.files, raw, &develop_recipe) {
-            Ok((image, _)) => match detector.detect(&image, 0.5) {
+            Ok((image, ..)) => match detector.detect(&image, 0.5) {
                 Ok(faces) => emit_faces(index, &faces),
                 Err(error) => emit_detection_error(index, &error),
             },
@@ -251,6 +256,9 @@ fn detect_groups(
             command.env_remove(DEVELOP_RECIPE_WORKER_ENV);
         }
         let output = command.output().context("启动人脸检测子进程失败")?;
+        if output.status.code() == Some(i32::from(stop::CANCELLED)) && stop::requested() {
+            return Err(stop::Cancelled.into());
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!("人脸检测子进程失败：{}", stderr.trim());
@@ -337,87 +345,11 @@ fn detect_groups_in_process(
     for group in groups {
         results.push(
             load_group_image_mode(&group.files, raw, &recipe)
-                .and_then(|(image, _)| detector.detect(&image, 0.5))
+                .and_then(|(image, ..)| detector.detect(&image, 0.5))
                 .map_err(|error| format!("{error:#}")),
         );
     }
     Ok(results)
-}
-
-fn raw_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["arw", "cr2", "cr3"]
-                .iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        })
-}
-
-fn jpg_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
-}
-
-fn supported(path: &Path) -> bool {
-    raw_extension(path) || jpg_extension(path)
-}
-
-fn group_key(path: &Path) -> (PathBuf, String) {
-    let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let stem = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    (parent, stem)
-}
-
-fn collect_groups(paths: &[PathBuf], verbose: bool) -> Result<Vec<Group>> {
-    let mut map: BTreeMap<(PathBuf, String), Vec<PathBuf>> = BTreeMap::new();
-    let mut add = |path: &Path| {
-        map.entry(group_key(path))
-            .or_default()
-            .push(path.to_path_buf());
-    };
-
-    for input in paths {
-        if input.is_file() {
-            if supported(input) {
-                add(input);
-            } else {
-                bail!("不支持的文件类型：{}", input.display());
-            }
-        } else if input.is_dir() {
-            for entry in WalkDir::new(input).sort_by_file_name() {
-                let entry = entry.with_context(|| format!("遍历失败：{}", input.display()))?;
-                if entry.file_type().is_file() && supported(entry.path()) {
-                    add(entry.path());
-                }
-            }
-        } else {
-            bail!("路径不存在：{}", input.display());
-        }
-    }
-
-    let mut groups: Vec<Group> = map
-        .into_values()
-        .map(|mut files| {
-            files.sort();
-            files.dedup();
-            Group { files }
-        })
-        .collect();
-    groups.sort_by(|a, b| a.files[0].cmp(&b.files[0]));
-
-    if groups.is_empty() {
-        bail!("没有找到可修图的图片（支持 .arw/.cr2/.cr3/.jpg/.jpeg）");
-    }
-    if verbose {
-        eprintln!("photo-retouch: 找到 {} 组图片", groups.len());
-    }
-    Ok(groups)
 }
 
 fn load_plain_image(path: &Path) -> Result<DynamicImage> {
@@ -453,31 +385,6 @@ fn load_raw_preview(path: &Path) -> Result<DynamicImage> {
     Ok(apply_orientation(image, meta.orientation))
 }
 
-fn load_image(path: &Path) -> Result<DynamicImage> {
-    if raw_extension(path) {
-        load_raw_preview(path)
-    } else {
-        load_plain_image(path)
-    }
-}
-
-/// 同组优先 JPG，再尝试 RAW；返回实际解码并摆正后的图像和来源路径。
-///
-/// 这是默认路径；保持与 `--raw` 加入前完全一致的候选顺序和预览解码。
-fn load_group_image(files: &[PathBuf]) -> Result<(DynamicImage, PathBuf)> {
-    let mut candidates: Vec<&PathBuf> = files.iter().filter(|path| jpg_extension(path)).collect();
-    candidates.extend(files.iter().filter(|path| raw_extension(path)));
-
-    let mut errors = Vec::new();
-    for path in candidates {
-        match load_image(path) {
-            Ok(image) => return Ok((image, path.clone())),
-            Err(err) => errors.push(format!("{}: {err:#}", path.display())),
-        }
-    }
-    bail!("组内没有可读的图片：{}", errors.join("；"));
-}
-
 fn load_developed_raw(path: &Path, recipe: &DevelopRecipe) -> Result<DynamicImage> {
     let image = develop_file(path, recipe)
         .with_context(|| format!("真实显影 RAW 失败：{}", path.display()))?;
@@ -486,7 +393,7 @@ fn load_developed_raw(path: &Path, recipe: &DevelopRecipe) -> Result<DynamicImag
         .with_context(|| format!("转换显影图像失败：{}", path.display()))
 }
 
-/// `--raw` 时先真实显影 RAW，再回退到同组 JPG；默认仍只走 `load_group_image`。
+/// 默认优先 JPG，`--raw` 时优先真实显影 RAW。
 fn scoring_candidates(files: &[PathBuf], raw: bool) -> Vec<&PathBuf> {
     let mut candidates: Vec<&PathBuf> = if raw {
         files.iter().filter(|path| raw_extension(path)).collect()
@@ -506,20 +413,18 @@ fn load_group_image_mode(
     files: &[PathBuf],
     raw: bool,
     recipe: &DevelopRecipe,
-) -> Result<(DynamicImage, PathBuf)> {
-    if !raw {
-        return load_group_image(files);
-    }
-
+) -> Result<(DynamicImage, PathBuf, PixelSource)> {
     let mut errors = Vec::new();
-    for path in scoring_candidates(files, true) {
-        let result = if raw_extension(path) {
-            load_developed_raw(path, recipe)
+    for path in scoring_candidates(files, raw) {
+        let (result, pixels) = if jpg_extension(path) {
+            (load_plain_image(path), PixelSource::Jpeg)
+        } else if raw {
+            (load_developed_raw(path, recipe), PixelSource::DevelopedRaw)
         } else {
-            load_plain_image(path)
+            (load_raw_preview(path), PixelSource::EmbeddedPreview)
         };
         match result {
-            Ok(image) => return Ok((image, path.clone())),
+            Ok(image) => return Ok((image, path.clone(), pixels)),
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
         }
     }
@@ -549,6 +454,7 @@ impl Scorer for NimaScorer<'_> {
 
 struct GroupResult {
     source: PathBuf,
+    pixel_source: PixelSource,
     target: PathBuf,
     before_score: f32,
     selected_score: f32,
@@ -566,6 +472,7 @@ struct GroupResult {
 #[derive(Debug, Serialize)]
 struct ReportRecord {
     source: PathBuf,
+    pixel_source: Option<PixelSource>,
     target: Option<PathBuf>,
     status: &'static str,
     nima_before: Option<f32>,
@@ -584,6 +491,7 @@ impl ReportRecord {
     fn success(result: &GroupResult, recipe: Option<serde_json::Value>) -> Self {
         Self {
             source: result.source.clone(),
+            pixel_source: Some(result.pixel_source),
             target: Some(result.target.clone()),
             status: "ok",
             nima_before: result.auto.then_some(result.before_score),
@@ -602,6 +510,7 @@ impl ReportRecord {
     fn failure(source: PathBuf, args: &Args, error: String) -> Self {
         Self {
             source,
+            pixel_source: None,
             target: None,
             status: "error",
             nima_before: None,
@@ -618,50 +527,84 @@ impl ReportRecord {
     }
 }
 
-/// 以 create_new 创建 JSONL 报告；已存在时作为全局错误处理。
+/// 只在整批（包括失败行）完成后发布报告，取消留下的半份报告不能被 Flow 读取。
 struct ReportWriter {
-    writer: BufWriter<File>,
+    path: PathBuf,
+    staging: StagedFile,
+}
+
+fn require_vacant(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(_) => bail!("目标已存在：{}", path.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("检查目标失败：{}", path.display())),
+    }
 }
 
 impl ReportWriter {
     fn create(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| format!("创建 JSONL 报告失败：{}", path.display()))?;
+        require_vacant(path).context("无法创建 JSONL 报告")?;
         Ok(Self {
-            writer: BufWriter::new(file),
+            path: path.to_owned(),
+            staging: StagedFile::create(path)
+                .with_context(|| format!("创建 JSONL 报告失败：{}", path.display()))?,
         })
     }
 
     fn write(&mut self, record: &ReportRecord) -> Result<()> {
-        serde_json::to_writer(&mut self.writer, record).context("序列化 JSONL 报告失败")?;
-        self.writer
-            .write_all(b"\n")
-            .context("写入 JSONL 报告失败")?;
-        self.writer.flush().context("刷新 JSONL 报告失败")?;
-        Ok(())
+        let mut line = serde_json::to_vec(record).context("序列化 JSONL 报告失败")?;
+        line.push(b'\n');
+        self.staging
+            .file()
+            .write_all(&line)
+            .context("写入 JSONL 报告失败")
+    }
+
+    fn publish(self) -> Result<()> {
+        self.staging
+            .finish()?
+            .publish(&self.path)
+            .with_context(|| format!("发布 JSONL 报告失败：{}", self.path.display()))
     }
 }
 
-fn write_recipe_file(path: &Path, recipe: &RetouchRecipe) -> Result<()> {
-    let json = recipe.to_json_pretty().context("序列化修图配方失败")?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("创建配方文件失败：{}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    if let Err(error) = writeln!(writer, "{json}") {
-        let _ = fs::remove_file(path);
-        return Err(error).with_context(|| format!("写入配方失败：{}", path.display()));
+const PENDING: &str = ".photo-retouch.pending";
+
+fn publish_pair(
+    jpeg: &ReadyFile,
+    target: &Path,
+    recipe: &RetouchRecipe,
+    recipe_path: &Path,
+) -> Result<()> {
+    let mut json = StagedFile::create(recipe_path)?;
+    writeln!(json.file(), "{}", recipe.to_json_pretty()?).context("写入配方失败")?;
+    let json = json.finish()?;
+    let marker = target.with_file_name(PENDING);
+    let details = format!(
+        "photo-retouch\nsource {:?}\nrecipe {:?}\njpeg {:?}\n",
+        std::path::absolute(&recipe.source)?,
+        std::path::absolute(recipe_path)?,
+        std::path::absolute(target)?,
+    );
+    // 选名与全尺寸编码之间可能有其他写入者占用 JPEG，不能给它补上本组配方。
+    require_vacant(target)?;
+    stop::checkpoint()?;
+    let pending = Pending::begin(&marker, &details)?;
+    // 从这里到 clear 不响应普通取消。先配方，再成片；第二步失败保留标记和已发布文件。
+    if let Err(e) = json.publish(recipe_path) {
+        pending.clear()?;
+        return Err(e).with_context(|| format!("发布配方失败：{}", recipe_path.display()));
     }
-    if let Err(error) = writer.flush() {
-        let _ = fs::remove_file(path);
-        return Err(error).with_context(|| format!("刷新配方失败：{}", path.display()));
-    }
-    Ok(())
+    jpeg.publish(target).with_context(|| {
+        format!(
+            "配方已发布，成片发布失败 {}，请检查未完成标记 {}",
+            target.display(),
+            marker.display()
+        )
+    })?;
+    json.verify(recipe_path)?;
+    jpeg.verify(target)?;
+    pending.clear()
 }
 
 fn process_group(
@@ -671,8 +614,10 @@ fn process_group(
     develop_recipe: &DevelopRecipe,
     faces: &[Face],
     reserved: &mut HashSet<PathBuf>,
+    before_dir: Option<&Path>,
 ) -> Result<GroupResult> {
-    let (image, source) = load_group_image_mode(&group.files, args.raw, develop_recipe)?;
+    let (image, source, pixel_source) =
+        load_group_image_mode(&group.files, args.raw, develop_recipe)?;
     let full = image.to_rgb8();
     let proxy = proxy_image(&full, crate::PROXY_MAX_EDGE);
     // 白平衡只从人脸皮肤估计，但增益应用到整张图；无脸时不改。
@@ -754,7 +699,17 @@ fn process_group(
         let auto_full = apply_auto(&balanced_full, &params);
         let blended = crate::blend(&balanced_full, &auto_full, alpha);
         let final_image = apply_local_effects(&blended, faces, args);
-        write_jpeg(&target, &final_image)?;
+        stop::checkpoint()?;
+        let jpeg = stage_jpeg(&target, &final_image)?;
+        // 让同一目录中只写 JPEG 的任务也避开尚未提交的配方。
+        #[cfg(unix)]
+        let _lock = {
+            let dir = File::open(&args.output)?;
+            dir.lock()?;
+            dir
+        };
+        Pending::check(&args.output.join(PENDING))?;
+        stop::checkpoint()?;
 
         if let Some(recipe_path) = &recipe_path {
             let recipe = RetouchRecipe {
@@ -768,11 +723,20 @@ fn process_group(
                 background: args.background,
                 auto,
             };
-            if let Err(error) = write_recipe_file(recipe_path, &recipe) {
-                // 配方是本次输出的组成部分；失败时撤掉刚写的 JPEG，保持配对。
-                let _ = fs::remove_file(&target);
-                return Err(error);
-            }
+            publish_pair(&jpeg, &target, &recipe, recipe_path)?;
+        } else {
+            jpeg.publish(&target)
+                .with_context(|| format!("发布 JPEG 失败：{}", target.display()))?;
+        }
+        #[cfg(unix)]
+        drop(_lock);
+        // 复用已摆正、尚未应用白平衡和修图参数的 RAW 图像。仅 Flow 提供临时目录。
+        if pixel_source != PixelSource::Jpeg
+            && let Some(dir) = before_dir
+            && let Some(name) = target.file_name()
+            && let Err(error) = preview::save_thumbnail(&image, &dir.join(name))
+        {
+            eprintln!("photo-retouch: 生成 RAW before 失败：{error:#}");
         }
     }
     reserved.insert(target.clone());
@@ -782,6 +746,7 @@ fn process_group(
 
     Ok(GroupResult {
         source,
+        pixel_source,
         target,
         before_score,
         selected_score,
@@ -850,6 +815,30 @@ fn print_verbose(result: &GroupResult) {
     );
 }
 
+// 仅 Flow 传入已校验的清单。无论文件是否仍在、条目是否成功，都不能复用旧路径。
+fn flow_reservations(path: &Path) -> Result<HashSet<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct History {
+        items: Vec<Item>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        target: Option<PathBuf>,
+        recipe: Option<PathBuf>,
+    }
+    let root = path.parent().context("历史清单路径没有父目录")?;
+    let bytes = fs::read(path).with_context(|| format!("读取历史清单失败：{}", path.display()))?;
+    let history: History = serde_json::from_slice(&bytes)
+        .with_context(|| format!("解析历史清单失败：{}", path.display()))?;
+    Ok(history
+        .items
+        .into_iter()
+        .flat_map(|item| [item.target, item.recipe])
+        .flatten()
+        .map(|file| crate::reservation_key(&root.join(file)))
+        .collect())
+}
+
 pub fn run(args: Args) -> Result<u8> {
     // ORT 2.0 每进程只允许一个 Environment：检测 worker 在子进程中只初始化
     // SCRFD，不加载 NIMA。这里必须先于正常修图逻辑分派。
@@ -861,14 +850,30 @@ pub fn run(args: Args) -> Result<u8> {
         bail!("--develop-recipe 只能在 --raw 下使用");
     }
     let develop_recipe = load_develop_recipe(args.develop_recipe.as_deref())?;
-    let groups = collect_groups(&args.paths, args.verbose)?;
+    let mut reserved = match std::env::var_os("PHOTO_FLOW_MANIFEST") {
+        Some(path) => flow_reservations(Path::new(&path))?,
+        None => HashSet::new(),
+    };
+    inputs::check_output(&args.paths, &args.output)?;
+    Pending::check_on_start(&args.output, PENDING)?;
+    let groups = inputs::collect_groups(&args.paths)?;
     if args.verbose {
         eprintln!("photo-retouch: {} 组输入，准备处理", groups.len());
     }
     let mut report = match args.report_jsonl.as_deref() {
-        Some(path) if !args.dry_run => Some(ReportWriter::create(path)?),
+        Some(path) if !args.dry_run => {
+            reserved.insert(crate::reservation_key(path));
+            Some(ReportWriter::create(path)?)
+        }
         _ => None,
     };
+    let before_dir = report
+        .as_ref()
+        .and_then(|_| std::env::var_os(preview::BEFORE_DIR_ENV))
+        .map(PathBuf::from);
+    if stop::requested() {
+        return Ok(stop::cancelled(&args.output));
+    }
     let mut model = if args.alpha.is_none() {
         let model_bytes = match args.model.as_ref() {
             Some(path) => {
@@ -887,7 +892,10 @@ pub fn run(args: Args) -> Result<u8> {
                 groups.len()
             );
         }
-        let detection = detect_groups(&groups, args.raw, args.develop_recipe.as_deref())?;
+        let detection = match detect_groups(&groups, args.raw, args.develop_recipe.as_deref()) {
+            Err(e) if e.is::<stop::Cancelled>() => return Ok(stop::cancelled(&args.output)),
+            result => result?,
+        };
         if args.verbose {
             eprintln!("photo-retouch: 人脸检测完成");
         }
@@ -901,11 +909,13 @@ pub fn run(args: Args) -> Result<u8> {
             .with_context(|| format!("创建输出目录失败：{}", args.output.display()))?;
     }
 
-    let mut reserved = HashSet::new();
     let mut had_error = false;
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     for (index, group) in groups.iter().enumerate() {
+        if stop::requested() {
+            return Ok(stop::cancelled(&args.output));
+        }
         let faces: &[Face] = match detection.as_ref() {
             Some(results) => match &results[index] {
                 Ok(faces) => faces,
@@ -936,6 +946,7 @@ pub fn run(args: Args) -> Result<u8> {
             &develop_recipe,
             faces,
             &mut reserved,
+            before_dir.as_deref(),
         ) {
             Ok(result) => {
                 if args.verbose {
@@ -1001,6 +1012,7 @@ pub fn run(args: Args) -> Result<u8> {
                 }
                 succeeded += 1;
             }
+            Err(err) if err.is::<stop::Cancelled>() => return Ok(stop::cancelled(&args.output)),
             Err(err) => {
                 let message = format!("{err:#}");
                 eprintln!(
@@ -1020,6 +1032,9 @@ pub fn run(args: Args) -> Result<u8> {
         }
     }
 
+    if let Some(report) = report {
+        report.publish()?;
+    }
     if args.dry_run {
         eprintln!(
             "photo-retouch: dry-run：成功计算 {}/{} 组，未创建目录或写入文件",
@@ -1041,6 +1056,7 @@ pub fn run(args: Args) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write_jpeg;
     use image::Rgb;
     use tempfile::TempDir;
 
@@ -1163,6 +1179,7 @@ mod tests {
                 &DevelopRecipe::default(),
                 &faces,
                 &mut HashSet::new(),
+                None,
             )
             .unwrap()
         };
@@ -1197,12 +1214,138 @@ mod tests {
         fs::write(&raw, b"not a raw file").unwrap();
         let files = vec![jpg.clone(), raw];
 
-        let (_, default_source) = load_group_image(&files).unwrap();
+        let (_, default_source, _) =
+            load_group_image_mode(&files, false, &DevelopRecipe::default()).unwrap();
         assert_eq!(default_source, jpg);
 
-        let (_, raw_source) =
+        let (_, raw_source, pixels) =
             load_group_image_mode(&files, true, &DevelopRecipe::default()).unwrap();
         assert_eq!(raw_source, jpg);
+        assert_eq!(pixels, PixelSource::Jpeg);
+    }
+
+    #[test]
+    fn recursive_retouch_rejects_overlaps_and_skips_flow_runs() {
+        let temp = TempDir::new().unwrap();
+        let input = temp.path().join("photos");
+        let original = write_source(&input.join("day1"), "original.jpg");
+        let old_run = input.join("old-run");
+        let target = write_source(&old_run.join("retouched"), "finished.jpg");
+        write_source(&old_run.join("thumbs"), "0001-after.jpg");
+        fs::write(old_run.join("manifest.json"), r#"{"version":1,"items":[]}"#).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        let retouch = |src: &Path, out: &Path| {
+            run(parse_args(&[
+                "photo-retouch",
+                src.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "--alpha",
+                "0",
+                "--beauty",
+                "0",
+            ])
+            .unwrap())
+        };
+        for out in [&input, temp.path(), &input.join("out")] {
+            let error = retouch(&input, out).unwrap_err().to_string();
+            assert!(
+                error.contains("输入目录") && error.contains("输出目录"),
+                "{error}"
+            );
+        }
+        assert!(!input.join("out").exists());
+        let out = temp.path().join("retouched");
+        for count in 1..=3 {
+            assert_eq!(retouch(&input, &out).unwrap(), 0);
+            assert_eq!(fs::read_dir(&out).unwrap().count(), count);
+        }
+        assert_eq!(retouch(&target, &out).unwrap(), 0);
+        assert!(out.join("finished_retouched.jpg").is_file());
+        assert_eq!(fs::read(target).unwrap(), bytes);
+        assert!(original.is_file());
+    }
+
+    #[test]
+    fn late_jpeg_collision_cannot_attach_a_recipe_to_the_winner() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let target = dir.join("sample_retouched.jpg");
+        let recipe_path = target.with_extension("json");
+        let jpeg = stage_jpeg(&target, &test_image()).unwrap();
+        fs::write(&target, b"concurrent").unwrap();
+        let recipe = RetouchRecipe {
+            version: RECIPE_VERSION,
+            source: dir.join("sample.jpg"),
+            develop: None,
+            alpha: 0.0,
+            beauty: 0.0,
+            face_wb: true,
+            eyes: 0.0,
+            background: 0.0,
+            auto: false,
+        };
+        assert!(publish_pair(&jpeg, &target, &recipe, &recipe_path).is_err());
+        drop(jpeg);
+        assert_eq!(fs::read(&target).unwrap(), b"concurrent");
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn interruption_after_recipe_publication_keeps_the_marker_and_blocks_reuse() {
+        let temp = TempDir::new().unwrap();
+        let out = temp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let target = out.join("sample_retouched.jpg");
+        let json = target.with_extension("json");
+        let source = write_source(temp.path(), "sample.jpg");
+        let jpeg = stage_jpeg(&target, &test_image()).unwrap();
+        // Simulate an I/O failure on the second link, after both encoders succeeded.
+        let part = out.read_dir().unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(part).unwrap();
+        let recipe = RetouchRecipe {
+            version: RECIPE_VERSION,
+            source: source.clone(),
+            develop: None,
+            alpha: 0.0,
+            beauty: 0.0,
+            face_wb: true,
+            eyes: 0.0,
+            background: 0.0,
+            auto: false,
+        };
+        assert!(publish_pair(&jpeg, &target, &recipe, &json).is_err());
+        assert!(!target.exists());
+        assert_eq!(
+            RetouchRecipe::from_json_str(&fs::read_to_string(&json).unwrap()).unwrap(),
+            recipe
+        );
+        let marker = fs::read_to_string(out.join(PENDING)).unwrap();
+        for path in [&source, &target, &json] {
+            assert!(marker.contains(path.to_str().unwrap()));
+        }
+        assert_eq!(out.read_dir().unwrap().count(), 2);
+        assert!(Pending::check(&out.join(PENDING)).is_err());
+    }
+
+    #[test]
+    fn report_collision_at_publication_never_removes_the_winner() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("report.jsonl");
+        let mut report = ReportWriter::create(&path).unwrap();
+        let args = parse_args(&["photo-retouch"]).unwrap();
+        report
+            .write(&ReportRecord::failure(
+                "broken.jpg".into(),
+                &args,
+                "error".into(),
+            ))
+            .unwrap();
+        assert!(!path.exists());
+        fs::write(&path, b"winner").unwrap();
+        assert!(report.publish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"winner");
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]
@@ -1287,6 +1430,26 @@ mod tests {
         assert_eq!(recipe.eyes, 0.4);
         assert_eq!(recipe.background, 0.3);
         assert!(!recipe.auto);
+    }
+
+    #[test]
+    fn flow_reserves_missing_targets_and_recipes_independently() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("manifest.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"items":[
+            {"target":"./retouched/sample_retouched.jpg","recipe":null},
+            {"target":null,"recipe":"retouched/sample_retouched_1.json","status":"failed"}
+        ]}"#,
+        )
+        .unwrap();
+        let output = temp.path().join("retouched");
+        let reserved = flow_reservations(&path).unwrap();
+        let (jpg, json) = unique_target_with_recipe(&output, Path::new("sample.jpg"), &reserved);
+        assert_eq!(jpg, output.join("sample_retouched_2.jpg"));
+        assert_eq!(json, output.join("sample_retouched_2.json"));
+        assert!(!output.exists());
     }
 
     #[test]
@@ -1408,7 +1571,8 @@ mod tests {
             .find(|record| record["status"] == "ok")
             .expect("缺少成功记录");
         let object = ok.as_object().unwrap();
-        assert_eq!(object.len(), 13);
+        assert_eq!(object.len(), 14);
+        assert_eq!(ok["pixel_source"], "jpeg");
         for key in [
             "source",
             "target",
@@ -1453,6 +1617,7 @@ mod tests {
             .find(|record| record["status"] == "error")
             .expect("缺少失败记录");
         assert_eq!(failed["status"], "error");
+        assert!(failed["pixel_source"].is_null());
         assert_eq!(failed["source"], broken.to_string_lossy().as_ref());
         assert!(failed["target"].is_null());
         assert!(failed["nima_before"].is_null());

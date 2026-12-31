@@ -1,6 +1,6 @@
 # phototool
 
-`phototool` 是整个 workspace 的原生 eframe/egui 图形启动器。一个窗口用标签页覆盖 `arw-focus`、`cp-dedup`、`photo-develop`、`photo-rate`、`photo-retouch`、`photo-flow`、`photo-review`：每个表单暴露对应 CLI 的全部选项，底部控制台显示 worker 子进程的 stdout、stderr 和退出码。默认打开的 **Pipeline** 标签页把 `pick.sh`、`flow.sh`、`review.sh` 三个 shell 阶段收进同一个窗口。
+`phototool` 是整个 workspace 的原生 eframe/egui 图形启动器。一个窗口用标签页覆盖 `arw-focus`、`cp-dedup`、`photo-develop`、`photo-rate`、`photo-retouch`、`photo-flow`、`photo-review`：各表单提供对应 CLI 的路径和处理参数，底部控制台显示 worker 子进程的 stdout、stderr 和退出码。默认打开的 **Pipeline** 标签页把 `pick.sh`、`flow.sh`、`review.sh` 三个 shell 阶段收进同一个窗口。
 
 GUI 本身**不执行任何图像算法，不在进程内调用工具 `run`**。每次点击 Run 都会重新启动当前 `phototool` 可执行文件，并设置 `PHOTOTOOL_WORKER=<工具 crate 名>`，由子进程调用对应库的 `Args` 和 `run`。Pipeline 页同样不复制脚本逻辑，而是用 `bash` 启动仓库/发布包根目录下的原脚本。这让 ONNX Runtime（ORT）的进程级环境、工具状态和 GUI 隔离；一次只运行一个任务。photo-retouch 的默认人脸检测仍由它原有的检测子进程隔离，真实 RAW 显影和评分流程不变，全局自动调色由 `photo-retouch` 自己处理。
 
@@ -40,7 +40,7 @@ PHOTOTOOL_WORKER=photo-retouch ./target/release/phototool --help
 
 - **1. Pick**：源 RAW 路径每行一个；留空则 `pick.sh` 使用 `/Volumes/*/DCIM`。成功后文件进入根目录的 `rundata/picked/`。
 - **2. Flow**：输入路径每行一个，留空则用 `rundata/picked/`；`Run output` 对应 `-o`，留空默认复用 `rundata/flow/`（碰撞加后缀、manifest 追加）。脚本固定执行 `photo-flow --raw`，因此用真实 RAW 显影并产出全尺寸修后 JPG；勾选 `New output directory` 才传 `--new-out` 新建 `rundata/flow_N`，勾选 `Verbose live logs` 传 `--verbose` 实时显示检测和逐组日志。更细的 `--alpha`、`--beauty`、`--eyes`、`--background`、`--develop-recipe` 等仍在 PhotoFlow 标签页。
-- **3. Review**：`Run directory` 留空时让 `review.sh` 选最近修改的 `rundata/flow`/`rundata/flow_*`；`Destination` 留空时用 `rundata/favorites/`。脚本把 run 和 `--dest` 传给独立的 `photo-review` 窗口，直接传递其退出码。输出目录可以在审阅窗口修改，首次导出时才创建。
+- **3. Review**：`Run directory` 留空时让 `review.sh` 选最近修改的 `rundata/flow`/`rundata/flow_*`；`Destination` 留空时用 `rundata/favorites/`。脚本把 run、`--dest` 和可选的 `--state` 传给独立的 `photo-review` 窗口，直接传递其退出码。输出目录可以在审阅窗口修改，首次导出时才创建。
 
 Pipeline 的 Flow 阶段和 `photo-flow` 标签页均提供 **Jobs** 输入框。填写 1–16 的整数会传递 `--jobs <N>`，由 `photo-flow` 校验。留空时省略该参数，沿用默认值 1（串行）。修图完成后，`photo-flow` 最多同时为 N 组生成缩略图、RAW 统计和清单条目。
 
@@ -54,24 +54,31 @@ Pipeline 的 Flow 阶段、`photo-retouch` 和 `photo-flow` 标签页均默认�
 | --- | --- |
 | Pipeline | `pick.sh`、`flow.sh`、`review.sh` 三个阶段（默认标签页） |
 | arw-focus | 输入路径、tolerance、SCRFD score、model、verbose、real RAW、develop recipe |
-| cp-dedup | 源路径与目的目录（每行一个）、verbose |
+| cp-dedup | 源路径与目的目录（每行一个）、verbose。使用默认快速模式，逐字节校验可用 Pipeline Pick 或命令行 `--verified` |
 | photo-develop | 输入、输出目录、recipe、JPEG quality、dry-run、verbose、stats |
 | photo-rate | 输入、输出目录、NIMA model、dry-run、no-prefix、verbose、real RAW、develop recipe |
 | photo-retouch | 输入、输出目录、NIMA model、beauty、Face-based white balance、eyes、background、alpha、dry-run、verbose、real RAW、develop recipe、save-recipe、report JSONL |
 | photo-flow | 输入、run 输出目录、Jobs、Force、real RAW、develop recipe、alpha、beauty、Face-based white balance、eyes、background、NIMA model |
-| photo-review | `photo-flow` run 目录、`--dest` 输出目录（默认工作目录下的 `rundata/favorites`） |
+| photo-review | `photo-flow` run 目录、`--dest` 输出目录（默认工作目录下的 `rundata/favorites`）、`--state` 审阅状态文件 |
+
+Pipeline 和七个工具页的每个文本框独立记录光标、选区和撤销历史。切换语言不改变这些记录。顶部工作目录在各页共用。
+
+`photo-rate` 页在按钮下方显示按工作目录展开的输入路径和归档目标。默认点击 **评分并移动原文件** 会把评分成功的原文件从 `rundata/picked/` 移入 `rundata/rated/` 下的分数目录。取消不会移回已归档的文件。勾选 **试运行** 后按钮变为 **仅评分并预览**，只输出计划，不创建目录或移动文件。
 
 ### 运行时间与取消
 
-单个工具和 Pipeline 阶段共用顶部状态栏。运行时显示任务名称和已用时间，例如 `Running photo-flow... (12s)`。超过一分钟后按分、秒显示，满一小时后加上小时。任务结束后，状态栏和控制台保留总耗时及退出码。收到外部信号而终止时，状态栏显示 `Terminated by signal`。启动失败（例如 working directory 不存在）会在控制台显示错误。
+状态栏和控制台保留启动时的任务名、耗时、退出码或 Unix 信号编号。切换标签页、修改表单或切换语言不会改变结果。对可确定的输出目录按启动时的工作目录展开。试运行和仅统计不显示输出目录。Flow 的 `--new-out` 由子工具选名，请看实际日志。Review 可在窗口内改变导出目录。
 
-运行期间可随时点击顶部的 **Cancel**，切换标签页后仍然有效。状态变为 `Cancelling`，所有 Run 按钮保持禁用。任务停止后，状态栏和控制台显示 `Cancelled` 和总耗时，此时可以再次运行。关闭启动器窗口也会停止当前任务。
+- 正常退出 0 显示“已完成”。Develop、Retouch、Rate、Flow 的单工具任务退出 1 显示“部分失败”。其他非零或信号退出显示“执行失败”。脚本保留实际退出码或信号。
+- 点击 **取消** 后显示“正在停止”，任务结束前不能启动第二个任务。监控线程确认中止后才显示“已取消”。任务已自行结束时，迟到的请求不改变结果。
+- 取消或关闭启动器时，Develop、Retouch、Rate 的 worker 和两个 Review 入口会先收到停止通知，最多等待 2 秒。前三个工具在发布前或组间响应并返回 130。其他脚本和工具直接进入进程组终止流程。macOS 和 Linux 上向独立进程组发送 TERM，约 200 毫秒后发送 KILL 并回收主进程。脱离该组的后代可能继续运行。主进程自然退出后，控制台最多再收集约 250 毫秒的输出。
+- 已发布的照片保留，Rate 不会将归档移回。强杀可能留下隐藏的 `.photo-*.part` 或 `.photo-review-*.part`。如遇 `.photo-retouch.pending` 或 `.photo-rate.pending`，请先按[中断恢复说明](../MANUAL.zh-CN.md#取消后目录里有临时文件)核对整组。
 
-两个 Review 入口取消时都会先通知审阅窗口停止工作，最多等待 2 秒让它清理临时文件并退出。超时后沿用强制终止流程。已发布的 JPEG 会保留，强制终止时可能留下隐藏的 `.photo-review-*.part` 文件。
+两个 Review 入口均可填写 **状态文件（--state）**。留空时默认使用 run 同级的 `<run 目录名>.review.json`，例如 `rundata/flow_3.review.json`。相对路径按 Pipeline 脚本根目录或单工具页 Working directory 解析。状态文件和导出目录必须位于 run 外，输入、manifest、缩略图和 target 都保持原样。
 
-取消不会撤销已完成的复制或写入，输出目录里可能留下不完整的文件。再次运行前请检查输出。在 macOS 和 Linux 上，启动器会向任务所在的独立进程组发送 TERM，短暂等待后再发送 KILL，尽量一起停止脚本启动的 `photo-flow` 等子进程。已脱离该进程组的进程可能继续运行。
+本地明文 JSON 自动保存 item id、含绝对路径的目标指纹、决策、全局滑块和三种画笔。分享时请留意路径隐私。重启只恢复 id 和指纹均匹配的有效记录。评分和导出提示不保存。损坏、版本不支持或读取失败会提示并停止自动写回。详见 [审阅状态与恢复](../photo-review/README.md#审阅状态与恢复)。
 
-两个 Review 入口共用独立窗口。滑块只对 after 调整曝光、对比度、饱和度、色温、色调和锐度。`Score after` 对全尺寸调整结果运行 NIMA，显示原始分和 photo-rate 参考分。`Export (A)` 原样复制未调整的成片或导出质量 95 的全尺寸 JPEG。按 [`cp-dedup` 规则](../cp-dedup/README.md) 去重，重复导出字节相同的 JPEG 会复用已有路径，冲突时加序号。Reject (R) 不导出。审阅窗口不再向 stdout 发送复制路径，运行期间占用唯一任务槽。
+两个 Review 入口共用独立窗口。预览、评分和导出只对 After 依次执行全局调整（含锐化）、液化、修复和光影（Dodge & Burn）。滑块只对 after 调整曝光、对比度、饱和度、色温、色调和锐度。`Score after` 对全尺寸调整结果运行 NIMA，显示原始分和 photo-rate 参考分。`Export (A)` 原样复制未调整的成片或导出质量 95 的全尺寸 JPEG。按 [`cp-dedup` 规则](../cp-dedup/README.md) 去重，重复导出字节相同的 JPEG 会复用已有路径，冲突时加序号。Reject (R) 不导出。审阅窗口不再向 stdout 发送复制路径，运行期间占用唯一任务槽。
 
 `photo-flow` 的 worker 从自身可执行文件所在目录查找同级 `photo-retouch` 和 `photo-develop`，因此源码构建（`target/debug` 或 `target/release`）与预编译包（`bin/`）都直接可用。
 

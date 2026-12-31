@@ -73,7 +73,7 @@ fn copies_nested_file_directly_into_existing_destination() {
 }
 
 #[test]
-fn matching_size_and_mtime_report_existing_path_without_overwriting() {
+fn cli_defaults_to_fast_reuse_on_matching_size_and_mtime() {
     let tmp = TempDir::new("skip");
     let src = tmp.dir("src").join("photo.ARW");
     let dest = tmp.dir("dest");
@@ -81,10 +81,47 @@ fn matching_size_and_mtime_report_existing_path_without_overwriting() {
     write_file(&src, b"new");
     write_file(&existing, b"old");
 
-    let output = cli().arg(&src).arg(&dest).output().unwrap();
+    let output = cli().arg("-v").arg(&src).arg(&dest).output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("仅元数据匹配"));
     assert_paths(output, &[&existing]);
     assert_eq!(fs::read(&existing).unwrap(), b"old");
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+}
+
+#[test]
+fn verified_cli_only_reuses_identical_bytes_even_for_numbered_files() {
+    let tmp = TempDir::new("verified-cli");
+    let src = tmp.dir("card A").join("photo.ARW");
+    let dest = tmp.dir("dest");
+    let existing = dest.join("photo.ARW");
+    let numbered = dest.join("photo_1.ARW");
+    write_file(&existing, b"aa");
+    write_file(&src, b"bb");
+
+    for _ in 0..2 {
+        let output = cli()
+            .arg("--verified")
+            .arg(&src)
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert_paths(output, &[&numbered]);
+        assert_eq!(fs::read(&existing).unwrap(), b"aa");
+        assert_eq!(fs::read(&numbered).unwrap(), b"bb");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+    }
+
+    write_file(&src, b"cc");
+    let output = cli()
+        .arg("--verified")
+        .arg(&src)
+        .arg(&dest)
+        .output()
+        .unwrap();
+    let next = dest.join("photo_2.ARW");
+    assert_paths(output, &[&next]);
+    assert_eq!(fs::read(numbered).unwrap(), b"bb");
+    assert_eq!(fs::read(next).unwrap(), b"cc");
 }
 
 #[test]

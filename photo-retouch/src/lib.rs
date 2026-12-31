@@ -13,8 +13,9 @@ pub use beauty::{
 };
 pub use recipe::{RECIPE_VERSION, RetouchRecipe};
 
+use photo_develop::publication::{ReadyFile, StagedFile};
+use photo_develop::stop;
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -317,11 +318,20 @@ pub fn unique_target(output_dir: &Path, source: &Path, reserved: &mut HashSet<Pa
     let base = target_base(source);
     for index in 0u64.. {
         let candidate = target_candidate(output_dir, &base, index);
-        if !candidate.exists() && !reserved.contains(&candidate) {
+        if candidate.symlink_metadata().is_err() && !reserved.contains(&candidate) {
             return candidate;
         }
     }
     unreachable!("文件后缀编号不会耗尽")
+}
+
+// 在通常不区分大小写的系统上，旧文件移走后仍须避开仅大小写不同的名字。
+fn reservation_key(path: &Path) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows)) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_owned()
+    }
 }
 
 /// 为 JPEG 与同名 `.json` 配方一起预留路径；任一文件已存在都跳到下一编号。
@@ -333,31 +343,28 @@ pub fn unique_target_with_recipe(
     reserved: &HashSet<PathBuf>,
 ) -> (PathBuf, PathBuf) {
     let base = target_base(source);
+    let occupied = |path: &Path| {
+        path.symlink_metadata().is_ok()
+            || reserved.contains(path)
+            || (cfg!(any(target_os = "macos", windows))
+                && reserved.contains(&reservation_key(path)))
+    };
     for index in 0u64.. {
         let target = target_candidate(output_dir, &base, index);
         let recipe = target.with_extension("json");
-        if !target.exists()
-            && !recipe.exists()
-            && !reserved.contains(&target)
-            && !reserved.contains(&recipe)
-        {
+        if !occupied(&target) && !occupied(&recipe) {
             return (target, recipe);
         }
     }
     unreachable!("文件后缀编号不会耗尽")
 }
 
-/// 以 quality=95 写入 RGB JPEG；`create_new` 防止意外覆盖。
-pub fn write_jpeg(path: &Path, image: &RgbImage) -> Result<()> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("创建输出文件失败：{}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    let result = (|| -> Result<()> {
-        let encoder = JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY);
-        encoder
+fn stage_jpeg(path: &Path, image: &RgbImage) -> Result<ReadyFile> {
+    let mut staging = StagedFile::create(path)
+        .with_context(|| format!("暂存输出文件失败：{}", path.display()))?;
+    {
+        let mut writer = BufWriter::new(staging.file());
+        JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY)
             .write_image(
                 image.as_raw(),
                 image.width(),
@@ -365,21 +372,23 @@ pub fn write_jpeg(path: &Path, image: &RgbImage) -> Result<()> {
                 ExtendedColorType::Rgb8,
             )
             .with_context(|| format!("编码 JPEG 失败：{}", path.display()))?;
-        writer
-            .flush()
-            .with_context(|| format!("刷新输出文件失败：{}", path.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(writer);
-        let _ = fs::remove_file(path);
+        writer.flush().context("刷新 JPEG 失败")?;
     }
-    result
+    Ok(staging.finish()?)
+}
+
+/// 以 quality=95 编码，完成后独占发布。
+pub fn write_jpeg(path: &Path, image: &RgbImage) -> Result<()> {
+    let jpeg = stage_jpeg(path, image)?;
+    stop::checkpoint()?;
+    jpeg.publish(path)
+        .with_context(|| format!("发布 JPEG 失败：{}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn alpha_zero_is_identity_and_other_alphas_blend() {

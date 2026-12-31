@@ -4,14 +4,19 @@ use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use image::{RgbImage, imageops};
 
 use crate::adjust::{MAX_RADIUS, MIN_RADIUS};
+use crate::brush::{Point, Segment, valid_settings};
+use serde::{Deserialize, Serialize};
 
 const GRID_SIDE: f32 = 512.0;
 
 /// Positions are UVs on the uncropped after image. Radius is a fraction of
 /// its long edge, so the brush stays circular on non-square images.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Push {
+    #[serde(with = "Point")]
     from: Pos2,
+    #[serde(with = "Point")]
     to: Pos2,
     radius: f32,
     strength: f32,
@@ -33,14 +38,30 @@ impl Push {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Liquify {
     strokes: Vec<Vec<Push>>,
 }
 
 impl Liquify {
+    pub fn stroke_count(&self) -> usize {
+        self.strokes.len()
+    }
+
     pub fn is_identity(&self) -> bool {
         self.strokes.is_empty()
+    }
+
+    pub fn valid(&self) -> bool {
+        self.strokes.iter().all(|stroke| {
+            !stroke.is_empty()
+                && stroke.iter().all(|p| {
+                    valid_settings(p.radius, p.strength)
+                        && p.from != p.to
+                        && Segment(p.from, p.to).valid()
+                })
+        })
     }
 
     pub fn push(&mut self, push: Push, start: bool) {
@@ -195,9 +216,8 @@ impl WarpedImage {
             .unwrap_or_else(|| self.base[(x, y)])
     }
 
-    /// Live preview only needs to upload the part changed by the new segment.
-    pub fn push(&mut self, push: Push) -> ([usize; 2], RgbImage) {
-        let area = self.append(push);
+    /// Render the union of the areas returned by a batch of `append` calls.
+    pub fn patch(&self, area: Rect) -> ([usize; 2], RgbImage) {
         let (x0, y0, x1, y1) = self.pixel_bounds(area);
         let patch = RgbImage::from_fn(x1 - x0, y1 - y0, |x, y| self.sample(x0 + x, y0 + y));
         ([x0 as usize, y0 as usize], patch)
@@ -317,7 +337,8 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let ([x, y], patch) = preview.push(push);
+            let area = preview.append(push);
+            let ([x, y], patch) = preview.patch(area);
             assert!(patch.width() < original.width());
             imageops::replace(&mut displayed, &patch, x as i64, y as i64);
             liquify.push(push, i < 2);

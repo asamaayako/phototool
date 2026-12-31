@@ -19,7 +19,7 @@ cargo build --release
 ./target/release/arw-focus a.ARW b.CR2 photos/ --tol 0.12
 
 # 相机作为 U 盘挂载后直接筛选，并通过管道把选中的去重复制到目标目录
-./target/release/arw-focus /Volumes/CAMERA/DCIM -v | ./target/release/cp-dedup ./rundata/picked
+./target/release/arw-focus /Volumes/CAMERA/DCIM -v | ./target/release/cp-dedup --verified ./rundata/picked
 
 # 改用真实 RAW 显影图检测，并套用显影配方
 ./target/release/arw-focus ~/Pictures/2026-12 --raw --develop-recipe develop.json -v
@@ -46,14 +46,18 @@ cargo build --release
    - Sony ARW：TIFF → ExifIFD → Sony MakerNote，读 `0x2027 FocusLocation`（`full_w, full_h, x, y`）。
    - Canon CR2：TIFF IFD0 的 `0x0111/0x0117` 取全尺寸 JPEG 预览，MakerNote 里找 AFInfo2/AFInfo3（`0x0026/0x003C`）。
    - Canon CR3：ISOBMFF 盒读，CMT1 取方向、CMT3 取 AFInfo2/AFInfo3、顶层预览 uuid 的 PRVW 取 JPEG 预览。
-2. Canon 解析 AFInfo 时使用内对焦掩码（并补上主对焦点），得到若干合焦框；Sony 得到单个 AF 点。框/点坐标先换算到显示空间。
-3. 读取 EXIF Orientation（CR3 取 CMT1），把对焦框从传感器空间换算到显示空间。
+2. Canon 解析 AFInfo 时使用内对焦掩码（并补上主对焦点），得到若干合焦框；Sony 得到单个 AF 点。每个点或框都保留自身未旋转的 AF 参考宽高。
+3. 读取 EXIF Orientation（CR3 取 CMT1），详细日志里的 AF 中心位置按显示方向换算。
 4. 默认只 seek 读内嵌 JPEG 预览并解码，按方向旋正；CR2 预览只取 IFD0 的 strip，避免误读后面的无损 raw 数据。加 `--raw` 时改为调用 `photo-develop` 解码真实传感器 RAW，并用显影后的全分辨率图做检测。
 5. 用内嵌的 SCRFD `det_10g.onnx`（ONNX Runtime，CPU）检测人脸和 5 个关键点：左眼、右眼、鼻尖、左嘴角、右嘴角。
-6. 计算 AF 点/合焦框边缘到该图所有脸、所有眼睛关键点的最近距离，取最近的一只眼；`距离 / 两眼间距 <= --tol` 即 PASS。多张脸、多个合焦框时任意一个满足即 PASS。
+6. 先排除旋正后检测图中眼距小于 1.5 像素的人脸。再把左右眼归一化坐标分别按 EXIF 方向逆变换（方向 6 和 8 互逆），乘以当前 AF 区域的参考宽高。在这套坐标中计算两眼间距和最近一眼到 AF 点或合焦框的距离，眼睛在框内或框边时距离为零。对每张脸、每个 AF 区域分别求比值，任意一个满足 `距离 / 两眼间距 <= --tol` 即 PASS。
 7. stdout 输出 PASS 的文件路径。筛选本身不写任何文件；`-v` 会打印该文件实际读入了多少 KB。
 
+例如 AF 参考尺寸为 6000×4000，左右眼水平相距画面宽度的 10%，对应眼距为 600 个 AF 像素。最近眼距 AF 点 60 像素时，比例为 0.10。同一构图和关键点在 1500×1000 预览与全尺寸图中均通过。默认阈值 0.18 包含边界，距离 108 像素时通过，109 像素时失败。
+
 ## 已知边界
+
+- 坐标映射假定检测图与 AF 参考画面覆盖相同构图。不同裁切、留边或关键点检测差异仍可能影响判定。
 
 - 「对焦对的是瞳孔」这里是**元数据**口径：相机的 AF 点元数据 vs 检测到的眼部关键点（SCRFD 关键点在眼中部），不是对像素做清晰度或瞳孔分割。
 - 只认人脸 + 人眼关键点，不做动物眼。
@@ -65,7 +69,9 @@ cargo build --release
 - 预览长边缩放到 1280，小脸的眼睛关键点精度会下降；`--raw` 仍按同一检测路径缩放。
 - `--raw` 比默认模式慢，并受 `photo-develop` 默认显影参数影响；需要固定风格时用 `--develop-recipe`。
 
-## 验证记录（2026-12-21 / 2026-12-25 增补 Canon）
+## 历史验证记录（2026-12-21 / 2026-12-25 增补 Canon）
+
+以下实拍和合成样本的比值来自统一 AF 坐标之前的版本。
 
 - 真实 ARW（raw.pixls.us，ILCE-7M3 `_DSC0009.ARW` / `_DSC0010.ARW`）：正确解析 `FocusLocation` `(6000, 4000, 3000, 2000)` 和 1,150,105 字节的预览；两张都不是人像，检测 0 张脸 → FAIL。
 - 合成 ARW（公开人像 JPEG + 手写 TIFF/EXIF/MakerNote）：6 张脸全部检出（最高脸分 0.83）；AF 放在眼睛上 → PASS（最近眼距离 0.002 × 眼距）；方向 6 旋转后仍 PASS；AF 放在画面中心 → 3.083 × 眼距 FAIL。

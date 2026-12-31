@@ -311,6 +311,7 @@ impl PhotoFlowForm {
 #[derive(Debug, Clone, Default)]
 pub struct PhotoReviewForm {
     pub run_dir: String,
+    pub state: String,
     pub dest: String,
 }
 
@@ -322,6 +323,7 @@ impl PhotoReviewForm {
             args.push(run_dir.to_owned());
         }
         push_value(&mut args, "--dest", &self.dest);
+        push_value(&mut args, "--state", &self.state);
         args
     }
 }
@@ -604,8 +606,18 @@ mod tests {
         let form = PhotoReviewForm {
             run_dir: "/tmp/flow_1".to_owned(),
             dest: "my exports".to_owned(),
+            state: "my state.json".to_owned(),
         };
-        assert_eq!(form.args(), ["/tmp/flow_1", "--dest", "my exports"]);
+        assert_eq!(
+            form.args(),
+            [
+                "/tmp/flow_1",
+                "--dest",
+                "my exports",
+                "--state",
+                "my state.json"
+            ]
+        );
         assert!(PhotoReviewForm::default().args().is_empty());
     }
 }

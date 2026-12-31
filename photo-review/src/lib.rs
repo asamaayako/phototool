@@ -1,4 +1,4 @@
-//! Native photo-flow review with session-only edits and full-resolution export.
+//! Native photo-flow review with local edits and full-resolution export.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,16 +12,19 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 
 pub mod adjust;
 mod app;
+mod brush;
+mod dodge_burn;
 mod heal;
 pub mod i18n;
 mod jobs;
 mod liquify;
 use adjust::Edits;
 pub use adjust::ManualAdjustments;
+mod persistence;
 mod target;
 
 pub use app::ReviewApp;
-use target::{TargetRevision, resolve_review_target};
+use target::{FileRevision, SourceIdentity, TargetKey, inspect_target};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
@@ -96,24 +99,59 @@ fn fmt_opt(value: Option<f32>, digits: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct ReviewItem {
     pub item: ManifestItem,
+    source: SourceIdentity,
     pub target_path: Option<PathBuf>,
     pub target_error: Option<String>,
+    isolated: Option<IsolatedTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IsolatedTarget {
+    Missing,
+    Conflict,
+    Preview,
 }
 
 impl ReviewItem {
-    fn new(run_dir: &Path, item: ManifestItem) -> Self {
-        let (target_path, target_error) = match item.target.as_deref() {
-            None => (None, Some("target is null".to_string())),
-            Some(target) => match resolve_review_target(run_dir, target) {
-                Ok(path) => (Some(path), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
-            },
-        };
-        Self {
+    fn new(run_dir: &Path, item: ManifestItem) -> (Self, Option<TargetKey>) {
+        let mut review = Self {
+            source: SourceIdentity::read(run_dir, &item.source),
             item,
-            target_path,
-            target_error,
+            target_path: None,
+            target_error: None,
+            isolated: None,
+        };
+        let mut key = None;
+        match review.item.target.as_deref() {
+            None => review.target_error = Some("target is null".to_string()),
+            Some(target) => match inspect_target(run_dir, target) {
+                Ok((path, identity)) => {
+                    key = Some(identity);
+                    if path.is_none() {
+                        review.isolated = Some(IsolatedTarget::Missing);
+                        review.target_error = Some(target.to_owned());
+                    }
+                    review.target_path = path;
+                }
+                Err(error) => review.target_error = Some(format!("{error:#}")),
+            },
         }
+        (review, key)
+    }
+
+    fn target_message(&self, i18n: i18n::I18n) -> Option<String> {
+        use i18n::Key;
+        if self.item.target.is_none() {
+            return Some(i18n.text(Key::TargetNotSet).to_owned());
+        }
+        let detail = self.target_error.as_deref()?;
+        let key = match self.isolated {
+            Some(IsolatedTarget::Missing) => Key::TargetMissing,
+            Some(IsolatedTarget::Conflict) => Key::TargetConflict,
+            Some(IsolatedTarget::Preview) => Key::PreviewUnavailable,
+            None => Key::TargetError,
+        };
+        Some(format!("{}: {detail}", i18n.text(key)))
     }
 
     pub fn can_accept(&self) -> bool {
@@ -121,27 +159,39 @@ impl ReviewItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Decision {
     Accept,
     Reject,
 }
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviousEdits {
+    // Version 1 of the sidecar had no source identity.
+    source: Option<SourceIdentity>,
+    decision: Option<Decision>,
+    edits: Edits,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Session {
-    revision: Option<TargetRevision>,
+    revision: Option<FileRevision>,
     needs_reload: bool,
     decision: Option<Decision>,
     edits: Edits,
+    pending: Vec<PreviousEdits>,
     score: Option<f32>,
     export: Option<(PathBuf, cp_dedup::CopyOutcome)>,
+    exported_without_heal: bool,
 }
 
 impl Session {
-    fn load(item: &mut ReviewItem, previous: Option<&Self>) -> Self {
+    fn load(item: &mut ReviewItem) -> Self {
         let mut session = Self::default();
         if let Some(path) = &item.target_path {
-            match TargetRevision::read(path) {
+            match FileRevision::read(path) {
                 Ok(revision) => session.revision = Some(revision),
                 Err(error) => {
                     item.target_path = None;
@@ -149,17 +199,45 @@ impl Session {
                 }
             }
         }
-        if let Some(previous) = previous {
-            session.decision = previous.decision;
-            session.edits = previous.edits.clone();
-        }
         session
+    }
+
+    // Only a live refresh can rebind a known source to a new development.
+    // Never automatically promote a previously quarantined edit.
+    fn inherit(&mut self, item: &ReviewItem, previous: PreviousEdits, can_rebind: bool) {
+        if previous.decision.is_none() && previous.edits.is_identity() {
+            return;
+        }
+        if item.can_accept()
+            && can_rebind
+            && !item.item.source.is_empty()
+            && previous.source.as_ref() == Some(&item.source)
+        {
+            self.apply_previous(previous);
+        } else {
+            self.pending.push(previous);
+        }
+    }
+
+    fn apply_previous(&mut self, previous: PreviousEdits) {
+        self.edits = previous.edits;
+        self.decision = previous.decision;
+        self.invalidate_results();
     }
 
     fn invalidate_results(&mut self) {
         self.score = None;
         self.export = None;
+        self.exported_without_heal = false;
     }
+}
+
+#[derive(Default)]
+struct Progress {
+    accepted: usize,
+    rejected: usize,
+    remaining: usize,
+    unavailable: usize,
 }
 
 /// 当前进程内的审阅状态。没有任何持久化副作用。
@@ -169,19 +247,41 @@ pub struct ReviewState {
     items: Vec<ReviewItem>,
     sessions: Vec<Session>,
     current: usize,
+    modified: bool,
 }
 
 impl ReviewState {
+    // The public manifest reader also serves diagnostic callers. Both
+    // window startup and F5 must reject unsafe paths before installing it.
+    fn load(run: &Path) -> Result<Self> {
+        let state = Self::new(run.to_owned(), load_manifest(run)?);
+        for review in &state.items {
+            let item = &review.item;
+            if let Some(error) = &review.target_error
+                && item.target.is_some()
+                && review.isolated.is_none()
+            {
+                bail!("item {}: {error}", item.id);
+            }
+            for path in [&item.before_thumb, &item.after_thumb, &item.recipe]
+                .into_iter()
+                .flatten()
+            {
+                inspect_target(run, path)
+                    .with_context(|| format!("item {}: invalid path {path}", item.id))?;
+            }
+        }
+        Ok(state)
+    }
+
     pub fn new(run_dir: PathBuf, mut items: Vec<ReviewItem>) -> Self {
-        let sessions = items
-            .iter_mut()
-            .map(|item| Session::load(item, None))
-            .collect();
+        let sessions = items.iter_mut().map(Session::load).collect();
         Self {
             run_dir,
             items,
             sessions,
             current: 0,
+            modified: false,
         }
     }
 
@@ -206,7 +306,8 @@ impl ReviewState {
     }
 
     pub fn current_decision(&self) -> Option<Decision> {
-        self.sessions.get(self.current).and_then(|s| s.decision)
+        self.current_item().filter(|item| item.can_accept())?;
+        self.sessions[self.current].decision
     }
 
     pub fn adjustments(&self) -> ManualAdjustments {
@@ -222,6 +323,7 @@ impl ReviewState {
         {
             session.edits.adjustments = adjustments.clamped();
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -229,6 +331,7 @@ impl ReviewState {
         if let Some(session) = self.sessions.get_mut(self.current) {
             session.edits.liquify.push(push, start);
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -244,6 +347,7 @@ impl ReviewState {
         {
             session.edits.liquify.undo();
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -253,6 +357,7 @@ impl ReviewState {
         {
             session.edits.liquify = Default::default();
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -260,6 +365,7 @@ impl ReviewState {
         if let Some(session) = self.sessions.get_mut(self.current) {
             session.edits.heal.strokes.push(stroke);
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -269,6 +375,7 @@ impl ReviewState {
             && stroke.extend(from, to)
         {
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -283,6 +390,7 @@ impl ReviewState {
             && session.edits.heal.strokes.pop().is_some()
         {
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
@@ -292,40 +400,114 @@ impl ReviewState {
         {
             session.edits.heal = Default::default();
             session.invalidate_results();
+            self.modified = true;
         }
     }
 
-    /// 重新读取当前 run，按 id 保留选择和决策。校验失败时保留原状态。
+    fn paint_light(&mut self, stroke: dodge_burn::Stroke, start: bool) {
+        if let Some(session) = self.sessions.get_mut(self.current) {
+            let strokes = &mut session.edits.dodge_burn.strokes;
+            if !start && let Some(last) = strokes.last_mut() {
+                last.segments.extend(stroke.segments);
+            } else {
+                strokes.push(stroke);
+            }
+            session.invalidate_results();
+            self.modified = true;
+        }
+    }
+
+    fn has_dodge_burn(&self) -> bool {
+        self.sessions
+            .get(self.current)
+            .is_some_and(|s| !s.edits.dodge_burn.is_identity())
+    }
+
+    fn undo_dodge_burn(&mut self) {
+        if let Some(session) = self.sessions.get_mut(self.current)
+            && session.edits.dodge_burn.strokes.pop().is_some()
+        {
+            session.invalidate_results();
+            self.modified = true;
+        }
+    }
+
+    fn reset_dodge_burn(&mut self) {
+        if let Some(session) = self.sessions.get_mut(self.current)
+            && !session.edits.dodge_burn.is_identity()
+        {
+            session.edits.dodge_burn = Default::default();
+            session.invalidate_results();
+            self.modified = true;
+        }
+    }
+
+    /// 按 id 定位，另行核对来源和成片身份。校验失败时保留原状态。
     pub fn refresh(&mut self) -> Result<()> {
-        let mut items = load_manifest(&self.run_dir)?;
-        // 启动时允许逐项展示 target 错误。刷新时若给出的路径未通过校验，
-        // 则保留整份旧列表。失败项可以没有 target。
-        let current = self
+        let mut refreshed = Self::load(&self.run_dir)?;
+        refreshed.current = self
             .current_item()
-            .and_then(|selected| items.iter().position(|it| it.item.id == selected.item.id))
-            .unwrap_or_else(|| self.current.min(items.len().saturating_sub(1)));
-        // A refresh can replace the target even under the same id. Keep
-        // decisions and edits but discard results computed from old pixels.
-        let sessions: HashMap<_, _> = self
+            .and_then(|selected| {
+                refreshed
+                    .items
+                    .iter()
+                    .position(|it| it.item.id == selected.item.id)
+            })
+            .unwrap_or_else(|| self.current.min(refreshed.len().saturating_sub(1)));
+        // Validation is complete. Move potentially large brush histories
+        // only now, leaving the old session intact on every error path.
+        let mut sessions: HashMap<_, _> = self
             .items
             .iter()
-            .zip(&self.sessions)
-            .map(|(item, session)| (item.item.id.as_str(), session))
+            .zip(self.sessions.drain(..))
+            .map(|(item, session)| (item.item.id.as_str(), (&item.source, session)))
             .collect();
-        let mut refreshed = Vec::with_capacity(items.len());
-        for item in &mut items {
-            let previous = sessions.get(item.item.id.as_str()).copied();
-            refreshed.push(Session::load(item, previous));
-            if let Some(error) = &item.target_error
-                && item.item.target.is_some()
-            {
-                bail!("item {}: {error}", item.item.id);
+        for (item, session) in refreshed.items.iter().zip(&mut refreshed.sessions) {
+            if let Some((source, previous)) = sessions.remove(item.item.id.as_str()) {
+                session.pending = previous.pending;
+                let can_rebind = matches!(source, SourceIdentity::File(_))
+                    || (session.revision.is_some() && session.revision == previous.revision);
+                session.inherit(
+                    item,
+                    PreviousEdits {
+                        source: Some(source.clone()),
+                        edits: previous.edits,
+                        decision: previous.decision,
+                    },
+                    can_rebind,
+                );
             }
         }
-        self.sessions = refreshed;
-        self.items = items;
-        self.current = current;
+        refreshed.modified = true;
+        *self = refreshed;
         Ok(())
+    }
+
+    fn migrate_previous(&mut self) {
+        if self.current_item().is_some_and(ReviewItem::can_accept)
+            && let Some(previous) = self.sessions[self.current].pending.pop()
+        {
+            self.sessions[self.current].apply_previous(previous);
+            self.modified = true;
+        }
+    }
+
+    fn discard_previous(&mut self) {
+        if let Some(session) = self.sessions.get_mut(self.current)
+            && session.pending.pop().is_some()
+        {
+            self.modified = true;
+        }
+    }
+
+    fn invalidate_target(&mut self) {
+        let session = &mut self.sessions[self.current];
+        session.invalidate_results();
+        session.needs_reload = true;
+        let item = &mut self.items[self.current];
+        item.target_path = None;
+        item.isolated = Some(IsolatedTarget::Preview);
+        item.target_error.clone_from(&item.item.target);
     }
 
     pub fn next(&mut self) {
@@ -339,30 +521,44 @@ impl ReviewState {
     }
 
     pub fn reject_current(&mut self) {
-        if !self.items.is_empty() {
+        if self.current_item().is_some_and(ReviewItem::can_accept)
+            && self.current_decision() != Some(Decision::Reject)
+        {
             self.sessions[self.current].decision = Some(Decision::Reject);
+            self.modified = true;
         }
     }
 
+    fn progress(&self) -> Progress {
+        let mut counts = Progress::default();
+        for (item, session) in self.items.iter().zip(&self.sessions) {
+            match (item.can_accept(), session.decision) {
+                (false, _) => counts.unavailable += 1,
+                (true, Some(Decision::Accept)) => counts.accepted += 1,
+                (true, Some(Decision::Reject)) => counts.rejected += 1,
+                (true, None) => counts.remaining += 1,
+            }
+        }
+        counts
+    }
+
+    pub fn unavailable_count(&self) -> usize {
+        self.progress().unavailable
+    }
+
     pub fn accepted_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|s| s.decision == Some(Decision::Accept))
-            .count()
+        self.progress().accepted
     }
 
     pub fn rejected_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|s| s.decision == Some(Decision::Reject))
-            .count()
+        self.progress().rejected
     }
 
+    /// All items without an active decision. The UI splits this into
+    /// remaining reviewable items and unavailable items.
     pub fn undecided_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|s| s.decision.is_none())
-            .count()
+        let counts = self.progress();
+        counts.remaining + counts.unavailable
     }
 }
 
@@ -389,11 +585,29 @@ pub fn load_manifest(run_dir: &Path) -> Result<Vec<ReviewItem>> {
             );
         }
     }
-    Ok(manifest
-        .items
-        .into_iter()
-        .map(|item| ReviewItem::new(run_dir, item))
-        .collect())
+    let mut items = Vec::with_capacity(manifest.items.len());
+    let mut by_target: HashMap<TargetKey, Vec<usize>> = HashMap::new();
+    for item in manifest.items {
+        let (review, key) = ReviewItem::new(run_dir, item);
+        if let Some(key) = key {
+            by_target.entry(key).or_default().push(items.len());
+        }
+        items.push(review);
+    }
+    for group in by_target.into_values().filter(|indices| indices.len() > 1) {
+        let ids = group
+            .iter()
+            .map(|&i| items[i].item.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        for index in group {
+            let item = &mut items[index];
+            item.target_path = None;
+            item.isolated = Some(IsolatedTarget::Conflict);
+            item.target_error = Some(ids.clone());
+        }
+    }
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -684,6 +898,13 @@ mod tests {
         fs::remove_file(run.join(MANIFEST_FILE)).unwrap();
         assert!(state.refresh().is_err());
         assert!(!run.join(MANIFEST_FILE).exists());
+        fs::write(run.join(MANIFEST_FILE), b"{").unwrap();
+        assert!(state.refresh().is_err());
+        write_manifest(
+            run,
+            &json!({"version": 1, "items": [base_item("a"), base_item("a")]}),
+        );
+        assert!(state.refresh().is_err());
         let mut unsafe_item = base_item("b");
         unsafe_item["target"] = json!("../outside.jpg");
         write_manifest(
@@ -695,6 +916,176 @@ mod tests {
         assert_eq!(state.len(), 1);
         assert_eq!(state.current_item().unwrap().item.id, "a");
         assert_eq!(state.current_decision(), Some(Decision::Accept));
+    }
+
+    #[test]
+    fn missing_history_does_not_mask_invalid_paths_at_startup_or_on_refresh() {
+        let dir = TempDir::new().unwrap();
+        let run = dir.path();
+        let mut missing = base_item("old");
+        missing["target"] = json!("moved/old.jpg");
+        write_manifest(run, &json!({"version": 1, "items":[missing]}));
+        let mut state = ReviewState::load(run).unwrap();
+        assert_eq!(state.unavailable_count(), 1);
+        for key in ["target", "before_thumb", "after_thumb", "recipe"] {
+            let mut bad = base_item("bad");
+            bad[key] = json!("../escape.jpg");
+            write_manifest(run, &json!({"version": 1, "items":[missing, bad]}));
+            assert!(ReviewState::load(run).is_err());
+            assert!(state.refresh().is_err());
+            assert_eq!(state.len(), 1);
+            assert_eq!(state.current_item().unwrap().item.id, "old");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_aliases_resolve_to_the_same_photo_but_retargeting_is_quarantined() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let run = dir.path();
+        let source = run.join("original.raw");
+        let alias = run.join("alias.raw");
+        fs::write(&source, b"one").unwrap();
+        symlink(&source, &alias).unwrap();
+        let save = |source: &Path, target: &str| {
+            fs::write(run.join(target), b"photo").unwrap();
+            write_manifest(
+                run,
+                &json!({"version":1, "items":[
+                    {"id":"a","source":source,"target":target,"status":"ok"}
+                ]}),
+            );
+        };
+        save(&source, "first.jpg");
+        let mut state = ReviewState::load(run).unwrap();
+        state.reject_current();
+        save(&alias, "second.jpg");
+        state.refresh().unwrap();
+        assert_eq!(state.current_decision(), Some(Decision::Reject));
+        fs::remove_file(&alias).unwrap();
+        fs::write(&alias, b"two").unwrap();
+        state.refresh().unwrap();
+        assert_eq!(state.current_decision(), None);
+        assert_eq!(state.sessions[0].pending.len(), 1);
+    }
+
+    #[test]
+    fn conflicting_targets_disable_all_related_jobs_on_load_and_refresh() {
+        use i18n::{I18n, Lang};
+        let temp = TempDir::new().unwrap();
+        let run = temp.path();
+        fs::create_dir(run.join("retouched")).unwrap();
+        for id in ["a", "safe"] {
+            image::RgbImage::new(8, 4)
+                .save(run.join(format!("retouched/{id}.jpg")))
+                .unwrap();
+        }
+        write_manifest(run, &json!({"version": 1, "items": [base_item("a")]}));
+        let mut state = ReviewState::new(run.into(), load_manifest(run).unwrap());
+        export_current(&mut state).unwrap();
+        let mut duplicate = base_item("b");
+        duplicate["target"] = json!("retouched/a.jpg");
+        let mut alias = base_item("c");
+        alias["target"] = json!("./retouched/./a.jpg");
+        write_manifest(
+            run,
+            &json!({"version": 1, "items": [
+                base_item("a"), duplicate, alias, base_item("safe")
+            ]}),
+        );
+        state.refresh().unwrap();
+        let cold = ReviewState::new(run.into(), load_manifest(run).unwrap());
+        for mut state in [state, cold] {
+            assert_eq!(state.accepted_count(), 0);
+            for _ in 0..3 {
+                let item = state.current_item().unwrap();
+                assert!(!item.can_accept());
+                for lang in Lang::ALL {
+                    let error = item.target_message(I18n::new(lang)).unwrap();
+                    assert!(error.contains("a, b, c"), "{error}");
+                }
+                let error = state.job(jobs::Task::Score).unwrap_err();
+                assert!(error.to_string().contains("a, b, c"));
+                assert!(export_current(&mut state).is_err());
+                assert_eq!(state.current_decision(), None);
+                state.next();
+            }
+            assert!(state.job(jobs::Task::Score).is_ok());
+            assert!(export_current(&mut state).unwrap().ends_with("safe.jpg"));
+            assert_eq!(state.accepted_count(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_history_cannot_export_a_replacement_even_with_a_cached_preview() {
+        let temp = TempDir::new().unwrap();
+        let run = temp.path().join("run");
+        fs::create_dir_all(run.join("retouched")).unwrap();
+        let first = run.join("retouched/0001.jpg");
+        image::RgbImage::new(8, 4).save(&first).unwrap();
+        fs::copy(&first, run.join("old-thumb.jpg")).unwrap();
+        fs::write(first.with_extension("json"), b"{}").unwrap();
+        let mut old = base_item("0001");
+        old["after_thumb"] = json!("old-thumb.jpg");
+        write_manifest(&run, &json!({"version":1, "items":[old]}));
+        let mut state = ReviewState::new(run.clone(), load_manifest(&run).unwrap());
+        fs::rename(first, temp.path().join("moved.jpg")).unwrap();
+        let next = run.join("retouched/0001_1.jpg");
+        image::RgbImage::from_pixel(8, 4, image::Rgb([0, 255, 0]))
+            .save(&next)
+            .unwrap();
+        let mut new = base_item("0002");
+        new["target"] = json!("retouched/0001_1.jpg");
+        write_manifest(&run, &json!({"version":1, "items":[old, new]}));
+        state.refresh().unwrap();
+        assert!(state.job(jobs::Task::Score).is_err());
+        let dest = temp.path().join("out");
+        assert!(state.job(jobs::Task::Export(dest.clone())).is_err());
+        assert!(!dest.exists());
+        assert_eq!(state.current_decision(), None);
+        state.next();
+        let job = state.job(jobs::Task::Export(dest.clone())).unwrap();
+        let result = job.execute(&mut None, || false);
+        state.finish(job, result).unwrap();
+        assert_eq!(
+            fs::read(dest.join("0001_1.jpg")).unwrap(),
+            fs::read(next).unwrap()
+        );
+        assert_eq!(state.current_decision(), Some(Decision::Accept));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_conflict_but_dangling_and_escaping_links_still_abort_refresh() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().unwrap();
+        let run = temp.path().join("run");
+        let dir = run.join("retouched");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.jpg"), b"photo").unwrap();
+        symlink("a.jpg", dir.join("b.jpg")).unwrap();
+        fs::hard_link(dir.join("a.jpg"), dir.join("c.jpg")).unwrap();
+        write_manifest(
+            &run,
+            &json!({"version":1, "items":[base_item("a"),base_item("b"),base_item("c")]}),
+        );
+        let mut state = ReviewState::new(run.clone(), load_manifest(&run).unwrap());
+        assert!(state.items.iter().all(|item| !item.can_accept()));
+        fs::remove_file(dir.join("b.jpg")).unwrap();
+        symlink("absent.jpg", dir.join("b.jpg")).unwrap();
+        assert!(state.refresh().is_err());
+        fs::remove_file(dir.join("b.jpg")).unwrap();
+        symlink(temp.path().join("absent.jpg"), dir.join("b.jpg")).unwrap();
+        assert!(state.refresh().is_err());
+        fs::rename(&dir, temp.path().join("moved")).unwrap();
+        state.refresh().unwrap();
+        assert!(
+            state
+                .items
+                .iter()
+                .all(|item| item.isolated == Some(IsolatedTarget::Missing))
+        );
     }
 
     #[test]

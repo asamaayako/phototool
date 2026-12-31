@@ -7,12 +7,12 @@ Sony ARW / Canon CR2 / CR3 筛选、去重拷贝、真实传感器 RAW 显影、
 ## 工具
 
 - [`arw-focus`](arw-focus/README.md) — 读取 ARW / CR2 / CR3 对焦元数据与内嵌预览，判断 AF 对焦点/合焦框是否落在人眼（瞳孔）上；stdout 输出通过筛选的文件路径。`--raw` 可改用 `photo-develop` 的真实传感器显影图检测，`--develop-recipe` 指定显影配方。
-- [`cp-dedup`](cp-dedup/README.md) — 去重拷贝。重名时先检查大小和 mtime，必要时分块比较内容，冲突时自动加序号保留两份。
+- [`cp-dedup`](cp-dedup/README.md) — 去重拷贝。默认按大小和 mtime 快速检查，`--verified` 逐字节校验，冲突时自动加序号保留两份。
 - [`photo-develop`](photo-develop/README.md) — 用 rawler 解码真实传感器 RAW，按严格 JSON 配方做曝光、色调、白平衡、降噪和锐化，输出完整分辨率、已按 EXIF 摆正的 sRGB JPEG。
 - [`photo-rate`](photo-rate/README.md) — 用 NIMA MobileNet 评分并把原始分映射到 1–10，再把同名的 RAW/JPG 成组移动到 `rundata/rated/<分数>/`；文件名可加两位分数前缀方便排序。`--raw` 可对含 RAW 的组用 `photo-develop` 真实显影图评分。
 - [`photo-retouch`](photo-retouch/README.md) — 复用 photo-rate 的 NIMA 模型，在本地 CPU 上从 4 档确定性修图强度里选分数最高的候选，并对检测到的人脸做基础磨皮/提亮，可选眼周提亮和背景压暗，输出全尺寸 JPEG；默认只处理 JPEG 或 RAW 内嵌预览，`--raw` 可用真实传感器显影图，`--save-recipe` 可写 version 2 可回放配方。
 - [`photo-flow`](photo-flow/README.md) — 一条命令批量编排 `photo-retouch`：按同 parent+stem 分组，生成自包含 run 目录（`manifest.json`、before/after 缩略图、全尺寸结果和配方 JSON），并汇总每组 NIMA、photo-rate 参考分与 RAW 显影统计；支持透传 `--raw`、配方、局部效果和模型参数。
-- [`photo-review`](photo-review/README.md) — 原生 GUI 人工微调。同步缩放比较 before/after，仅调整 after，支持手动液化和污点修复（Spot Healing），用内嵌 NIMA 评分，按 `A` 去重导出全尺寸 JPEG。
+- [`photo-review`](photo-review/README.md) — 原生 GUI 人工微调。同步缩放比较 before/after，仅调整 after，支持手动液化、污点修复和光影（Dodge & Burn），自动保存编辑与决策，用内嵌 NIMA 评分，按 `A` 去重导出全尺寸 JPEG。
 - [`phototool`](phototool/README.md) — 原生 eframe/egui 图形启动器：标签页覆盖以上七个工具，可设置 working directory、逐任务启动 worker 子进程、在窗口内查看 stdout/stderr 与退出状态；一次只运行一个任务。Review 页在独立的 `photo-review` 窗口中完成微调和导出。
 
 ## 下载
@@ -29,7 +29,7 @@ Sony ARW / Canon CR2 / CR3 筛选、去重拷贝、真实传感器 RAW 显影、
 cargo build --release
 ```
 
-生成：
+默认生成以下可执行文件。
 
 - `target/release/arw-focus`
 - `target/release/cp-dedup`
@@ -40,17 +40,21 @@ cargo build --release
 - `target/release/photo-review`
 - `target/release/phototool`
 
+`pick.sh`、`flow.sh`、`review.sh` 在脚本根目录运行，依次采用 `CARGO_TARGET_DIR`、`CARGO_BUILD_TARGET_DIR` 指定的目录。未设置这两个变量时，源码构建通过 `cargo metadata --offline --no-deps` 读取 Cargo 配置的 `build.target-dir`（默认 `target`）。脚本在该目录的 `release/` 下找工具，也支持预编译包的 `bin/` 和脚本同目录。指定自定义目录后不会回退到旧的 `target/release/`。
+
 ## 简单用法
 
 预编译包用 `./bin/arw-focus`、`./bin/cp-dedup`、`./bin/photo-develop`、`./bin/photo-rate`、`./bin/photo-retouch`、`./bin/photo-flow`、`./bin/photo-review`；图形启动器是 `./bin/phototool`。从源码构建则用 `target/release/...`。七个命令行工具的 `--help` 都写了完整选项、输入输出格式和退出码。
 
 ## 图形启动器与库入口
 
-`./target/release/phototool`（预编译包为 `./bin/phototool`）是原生 eframe/egui 窗口。默认的 **Pipeline** 标签页直接运行仓库/发布包根目录下的 `pick.sh`、`flow.sh`、`review.sh`：Pick 输入路径留空用自动卡片扫描，Flow 输入留空用 `rundata/picked/` 且固定 `--raw`（默认复用 `rundata/flow/`，可勾选新建目录或实时日志），Review 留空用最新 `rundata/flow` 与 `rundata/favorites/`。Pipeline 的 Flow 阶段和 `photo-flow` 标签页都提供 **Force**，默认不勾选。勾选后传递 `--force`，重新处理所有输入组并保留历史结果。单独的七个工具标签页覆盖 `arw-focus`、`cp-dedup`、`photo-develop`、`photo-rate`、`photo-retouch`、`photo-flow`、`photo-review`，每个表单暴露对应 CLI 的全部选项；路径字段每行一个，留空时沿用该工具默认值。窗口顶部可设置 working directory（默认当前进程 cwd），并原样应用到 worker 子进程；Pipeline 页的脚本在脚本根目录运行。一次只运行一个任务，底部控制台显示 stdout/stderr 与退出码。独立 photo-review 标签页也可设置 `--dest`，两种入口共用相同的审阅和导出窗口。GUI 不启动 Web/TUI/HTTP 服务，不联网。启动器自身支持 `phototool --help` 和 `phototool --version`；工具帮助仍用 worker 转发，例如 `PHOTOTOOL_WORKER=photo-retouch ./target/release/phototool --help`。
+`./target/release/phototool`（预编译包为 `./bin/phototool`）是原生 eframe/egui 窗口。默认的 **Pipeline** 标签页直接运行仓库/发布包根目录下的 `pick.sh`、`flow.sh`、`review.sh`：Pick 输入路径留空用自动卡片扫描，Flow 输入留空用 `rundata/picked/` 且固定 `--raw`（默认复用 `rundata/flow/`，可勾选新建目录或实时日志），Review 留空用最新 `rundata/flow` 与 `rundata/favorites/`。Pipeline 的 Flow 阶段和 `photo-flow` 标签页都提供 **Force**，默认不勾选。勾选后传递 `--force`，重新处理所有输入组并保留历史结果。单独的七个工具标签页覆盖 `arw-focus`、`cp-dedup`、`photo-develop`、`photo-rate`、`photo-retouch`、`photo-flow`、`photo-review`。路径字段每行一个，留空时沿用该工具默认值。独立的 `cp-dedup` 表单使用快速模式，需要逐字节校验时可用 Pipeline 的 Pick 或命令行 `--verified`。窗口顶部可设置 working directory（默认当前进程 cwd），并原样应用到 worker 子进程；Pipeline 页的脚本在脚本根目录运行。一次只运行一个任务，底部控制台显示 stdout/stderr 与退出码。两个 Review 入口都可以设置 `--dest` 和 `--state`，共用相同的审阅和导出窗口。GUI 不启动 Web/TUI/HTTP 服务，不联网。启动器自身支持 `phototool --help` 和 `phototool --version`；工具帮助仍用 worker 转发，例如 `PHOTOTOOL_WORKER=photo-retouch ./target/release/phototool --help`。
+
+点击取消后，状态栏先显示“正在停止”，最终保留原任务名、退出码或信号，并区分“已完成”“部分失败”“执行失败”和“已取消”。Develop、Retouch、Rate 在目标目录暂存并同步完整文件后，以硬链接独占发布。已发布文件保留，Rate 不回滚已完成的移动。若中断后出现 `.photo-retouch.pending` 或 `.photo-rate.pending`，请先按[手册](MANUAL.zh-CN.md#取消后目录里有临时文件)核对源文件和目标文件，再恢复操作。
 
 Pipeline 的 Flow 阶段和 `photo-flow` 标签页都有 **Jobs** 输入框。填写 1–16 的整数会传递 `--jobs <N>`，控制修图后同时生成缩略图、RAW 统计和清单条目的组数。留空时省略该参数，沿用默认值 1（串行）。
 
-每个现有 crate 也公开库入口：`pub use cli::{Args, run};`，其中 `Args` 是原样保留的 `clap::Parser`，`run(args) -> anyhow::Result<u8>` 返回原 CLI 退出码。`src/main.rs` 只做解析、调用库 `run`、按原规则打印错误；`photo-flow` 和 `photo-review` 保留原有根级导出。
+每个现有 crate 也公开库入口：`pub use cli::{Args, run};`，其中 `Args` 是原样保留的 `clap::Parser`，`run(args) -> anyhow::Result<u8>` 返回原 CLI 退出码。Develop、Retouch、Rate 的独立入口还会安装 Unix 停止信号处理器。`photo-flow` 和 `photo-review` 保留原有根级导出。
 
 `phototool` 不在 UI 进程里调用这些库。设置 `PHOTOTOOL_WORKER` 后，同一个二进制变成无界面 worker，使用对应 crate 的 `Args`/`run`，stdout/stderr 与退出码和原 CLI 一致：
 
@@ -83,11 +87,13 @@ PHOTOTOOL_WORKER=photo-flow ./target/release/phototool rundata/picked -o /tmp/ru
 # 直接给源文件 + 目标目录（目标目录必须已存在）
 ./target/release/cp-dedup a.ARW b.ARW ~/Pictures/picked
 
-# 从 stdin 接收源路径，只给目标目录
-printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
+# 从 stdin 接收源路径，复用前逐字节校验
+printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup --verified ~/Pictures/picked
 ```
 
-命令行和库函数 `copy_dedup` 默认采用快速检查。同名普通文件大小和 mtime 都相同就直接跳过（不读内容）。大小相同但 mtime 不同时分块比较内容，字节相同就复用已有路径。需要逐字节确认时，库调用方可使用 `copy_dedup_verified` 或用 `publish_staged` 发布临时文件。
+命令行和库函数 `copy_dedup` 默认采用快速检查。同名普通文件大小和 mtime 都相同就直接跳过，**即使内容不同也可能复用已有路径**。大小相同但 mtime 不同时才分块比较内容。`-v` 会标明哪些跳过仅依据元数据。
+
+导入原片建议用 `--verified`。它对每个等长候选文件逐字节比较，只有内容完全一致才复用。库调用方可使用 `copy_dedup_verified` 或用 `publish_staged` 发布临时文件。
 
 两种方式遇到大小不同、比较发现内容不同或文件名被符号链接占用时，都会依次尝试 `名字_1.ARW`、`名字_2.ARW` 等，按同样规则检查，不覆盖已有文件。
 
@@ -111,6 +117,8 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 
 ### photo-rate：按美学分归档
 
+在启动器的 `photo-rate` 页，先核对按钮下方的输入和归档路径。默认按钮为 **评分并移动原文件**，取消不会移回已归档文件。勾选试运行后，按钮变为 **仅评分并预览**。
+
 ```bash
 # 默认读取 ./rundata/picked，移动到 ./rundata/rated/1..10；先 dry-run 看分数和计划
 ./target/release/photo-rate -n
@@ -123,7 +131,7 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 ./target/release/photo-rate --raw --develop-recipe recipe.json
 ```
 
-默认先把 NIMA 原始分按固定区间 `3.50–5.08` 线性映射到 `1–10`（越界夹到两端），再四舍五入分到 `rundata/rated/1`…`rundata/rated/10`，文件名前加两位分数前缀（例如 `08_DSC00298.ARW`）。同 stem 的 RAW 和 JPG 会成组评分、成组移动；默认是**移动**而不是复制，目标重名时自动加 `_1`、`_2` 后缀，不覆盖已有文件。`--raw` 只改变含 RAW 组的评分来源，分组、整组移动、分桶和默认 JPG 优先路径不变。详见 [`photo-rate/README.md`](photo-rate/README.md)。
+默认先把 NIMA 原始分按固定区间 `3.50–5.08` 线性映射到 `1–10`（越界夹到两端），再四舍五入分到 `rundata/rated/1`…`rundata/rated/10`，文件名前加两位分数前缀（例如 `08_DSC00298.ARW`）。同目录、小写 stem 相同的 RAW 和 JPEG 成组评分，默认**移动原文件**。分桶内任一支持的照片扩展名占用了该 stem，整组统一顺延至 `_1`、`_2` 等，重复归档也保留独立的一份。请显式选择实体文件，目录扫描会跳过符号链接。`--raw` 只改变含 RAW 组的评分来源，分组、整组移动、分桶和默认 JPG 优先路径不变。详见 [`photo-rate/README.md`](photo-rate/README.md)。
 
 ### photo-retouch：NIMA 引导自动修图
 
@@ -188,14 +196,14 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 
 `photo-flow` 对每个输入按 `photo-retouch` 的同 parent+stem 规则分组，在 run 目录内写出 `manifest.json`、`retouch-report.jsonl`（重名时取 `retouch-report_1.jsonl` 等）、`retouched/`（全尺寸 JPEG + 强制 `--save-recipe` 的同名配方）和 `thumbs/`（最长边 480 的 before/after JPEG）。默认增量复用 `rundata/flow/` 或 `-o` 指定的目录。输入组和修图参数相同、状态为 `ok` 且全尺寸结果和两张缩略图都在时跳过该组。全部跳过时只打印汇总，不启动修图、不生成新报告、不改写清单。`--force` 强制重跑所有组并保留历史，`--new-out` 则新建独立目录。
 
-图片/配方碰撞由 `photo-retouch` 加 `_1`、`_2` 后缀，thumb 用续号 item id，旧 manifest items 保留并追加新项。`photo-flow` 通过 `photo-retouch --report-jsonl` 的严格 JSONL 获取每组状态、NIMA 与参数，不解析人类 stdout；before 以 `photo-retouch` 实际选中的 `source` 为准（`--raw` 的 RAW 组按同一显影配方生成临时真实显影图，不会拿同组相机 JPG 冒充 before），并逐个 RAW 调 `photo-develop --stats` 写入 `raw_stats`。before 或 stats 失败只让对应字段为 `null`。单组失败继续整批并退出码 1；参数、无效的既有 manifest 或 `photo-retouch` 全局错误退出码 2。同一 run 目录用 `.photo-flow.lock` 做单写锁。`-v/--verbose` 会实时转发检测和逐组日志。manifest 记录 before/after、NIMA 原始分、按 photo-rate 固定区间映射到 1–10 的参考分、配方与 raw_stats 摘要；人工筛选直接用 `./review.sh` 打开原生 GUI。详见 [`photo-flow/README.md`](photo-flow/README.md)。
+图片/配方碰撞由 `photo-retouch` 加 `_1`、`_2` 后缀，thumb 用续号 item id，旧 manifest items 保留并追加新项。`photo-flow` 通过 `photo-retouch --report-jsonl` 的严格 JSONL 获取每组状态、NIMA 与参数，不解析人类 stdout；before 使用报告中 `source` 和 `pixel_source` 指明的 JPEG、RAW 内嵌预览或真实显影图。RAW before 由 Retouch 从修图前的底图生成。Flow 逐个 RAW 调 `photo-develop --stats` 写入 `raw_stats`。before 或 stats 失败只让对应字段为 `null`。单组失败继续整批并退出码 1；参数、无效的既有 manifest 或 `photo-retouch` 全局错误退出码 2。同一 run 目录用 `.photo-flow.lock` 做单写锁。`-v/--verbose` 会实时转发检测和逐组日志。manifest 记录 before/after、NIMA 原始分、按 photo-rate 固定区间映射到 1–10 的参考分、配方与 raw_stats 摘要；人工筛选直接用 `./review.sh` 打开原生 GUI。详见 [`photo-flow/README.md`](photo-flow/README.md)。
 
 ### 管道串起来
 
 ```bash
 # 从相机挂载目录筛选对焦在瞳孔上的 RAW，并去重拷贝到目标目录
 ./target/release/arw-focus /Volumes/CAMERA/DCIM -v \
-  | ./target/release/cp-dedup ./rundata/picked
+  | ./target/release/cp-dedup --verified ./rundata/picked
 ```
 
 ## 一键筛选
@@ -207,7 +215,11 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 ./pick.sh 路径...     # 或指定 .arw/.cr2/.cr3 文件 / 目录
 ```
 
-源码目录里会先自动构建；预编译包里直接用 `bin/` 里的二进制。结果去重拷进 `./rundata/picked/`，筛选结果边产出边复制；每张入选的 RAW 会顺带复制同目录同名的 JPG（若存在，只看名字，不参与筛选）。进度日志走 stderr，stdout 输出最终路径。
+`pick.sh` 收齐入选路径后，按来源目录和小写 stem 成组复制到 `./rundata/picked/`。每张入选 RAW 会带上同目录同名的 `.JPG` 或 `.jpg`（若存在，不参与筛选）。例如已有 `x.ARW` 时，另一张卡的 `x.ARW` 和 `x.JPG` 会一起使用 `x_1`。已有 `x_1.CR3` 时，两份文件一起顺延到 `x_2`。
+
+**Pick 强制使用 `cp-dedup --verified --photo-groups rundata/.picked-sources`**。只有来源记录、整组成员和每个文件的字节全部一致才复用。旧文件缺少记录、缺少配套或来源不同都会另存整组。清卡前请另行核对完整备份。
+
+stdout 只列出本次入选文件的最终路径，进度和错误写到 stderr。空目录或零 PASS 时，脚本提示“本次入选 0 张，旧文件保留”并退出 0。此时 `rundata/picked/` 里可能还有之前的照片，直接运行 `./flow.sh` 会读取它们。筛选或复制失败仍返回非零。
 
 选完后可以先 `./target/release/photo-rate -n` 看分数和移动计划，再运行 `./target/release/photo-rate` 归档到 `./rundata/rated/<分数>/`；也可以运行 `./target/release/photo-retouch` 对原图做 NIMA 引导修图，结果写到 `./rundata/retouched/`。需要真实传感器数据显影时，可用 `./target/release/photo-develop` 输出到 `./rundata/developed/`，或在 `photo-rate` / `photo-retouch` / `arw-focus` 中显式加 `--raw`（可配 `--develop-recipe`）。需要批量修图并人工筛选时，运行 `./flow.sh`（等价于 `photo-flow --raw`），再用 `./review.sh` 打开原生 GUI；在窗口中微调并导出到 `./rundata/favorites/`。
 
@@ -233,17 +245,22 @@ printf '%s\n' a.ARW b.ARW | ./target/release/cp-dedup ~/Pictures/picked
 # 阶段 3：原生 GUI 人工微调、评分和导出
 ./review.sh                         # 最近修改的 rundata/flow 或 rundata/flow_*，默认 rundata/favorites/
 ./review.sh rundata/flow ~/Pictures/favorites
+./review.sh rundata/flow_3 --state ~/Pictures/flow_3.review.json
 ```
 
 也可以直接打开 `./target/release/phototool`（预编译包 `./bin/phototool`），在默认的 Pipeline 页依次点击 **Run pick.sh / Run flow.sh / Run review.sh**；它复用同样的三个脚本，不复制逻辑。Flow 阶段和 `photo-retouch`、`photo-flow` 标签页均可取消勾选 **Face-based white balance** 来传递 `--no-face-wb`。
 
-阶段 2 的 `flow.sh` 执行 `photo-flow --raw "$@"`，含 RAW 的组用真实传感器显影图完成检测、评分和最终修图，并在阶段 2 就写出 `retouched/` 全尺寸 JPG 与同名配方；`thumbs/` 只是最长边 480 的审阅缩略图。阶段 3 的 `photo-review` 显示历史评分与配方摘要，并可在 Before/After 上同步缩放、平移。方向键翻页，`R` 拒绝，`F5` 刷新并按 id 保留微调、液化和修复笔画及决策。
+阶段 2 的 `flow.sh` 执行 `photo-flow --raw "$@"`，含 RAW 的组用真实传感器显影图完成检测、评分和最终修图，并在阶段 2 就写出 `retouched/` 全尺寸 JPG 与同名配方；`thumbs/` 只是最长边 480 的审阅缩略图。阶段 3 的 `photo-review` 显示历史评分与配方摘要，并可在 Before/After 上同步缩放、平移。方向键翻页，`R` 拒绝，`F5` 刷新会核对来源身份：同源重新显影保留当前会话的滑块、三种画笔和决策，换源则隔离旧记录并提供迁移/丢弃入口。
 
-在 **调整（Adjust）** 中调节曝光、对比度、饱和度、色温、色调与锐度。切到 **液化（Liquify）** 后，在 After 上左键拖动可推移像素。切到 **修复（Heal）** 后，左键单击或涂抹小污点可用附近纹理修补。两种画笔都能调节半径和强度，可分别撤销上一笔或重置。Before 始终保持原样。
+在 **调整（Adjust）** 中调节曝光、对比度、饱和度、色温、色调与锐度。切到 **液化（Liquify）** 后，在 After 上左键拖动可推移像素。切到 **修复（Heal）** 后，左键单击或涂抹小污点可用附近纹理修补。切到 **光影（Dodge & Burn）**，选择减淡（提亮）或加深（压暗），在 After 上左键单击或拖动，松开完成一笔。光影半径为长边的 1%–30%（默认 5%），强度为 1%–100%（默认 50%）。边缘平滑衰减，多笔可以叠加。三种画笔的标签和撤销按钮显示各自笔数。移出 After 再移入会另起一笔。放大后左拖 Before 可以同步平移，Before 始终保持原样。
 
-预览、评分和导出统一按 **全局调整（含锐化）→ 液化 → 污点修复** 的顺序处理。**Score after** 只对最终的全尺寸 After 运行 NIMA，单独显示原始分和 photo-rate 1–10 分。**Export (A)** 将全尺寸成片导出，无任何调整时验证 JPEG 解码后原样复制，存在编辑时编码为质量 95 的 JPEG。两种导出都校验文件内容，无论 mtime 是否相同，只有字节完全一致才复用已有路径。成功后才记为 Accepted。评分与导出都要求有效的 run 内成功项。若检测到成片已更换，按 F5 重新加载后再操作。预览基于缩略图，高光、锐化、局部变形和修复纹理可能与全尺寸导出不同。
+预览、评分和导出统一按 **全局调整（含锐化）→ 液化 → 污点修复 → 光影** 的顺序处理。**Score after** 只对最终的全尺寸 After 运行 NIMA，单独显示原始分和 photo-rate 1–10 分。**Export (A)** 将全尺寸成片导出；没有实际生效的调整（修复笔在全尺寸找不到可用纹理也算无效）时，验证 JPEG 解码后原样复制，存在生效编辑时编码为质量 95 的 JPEG。两种导出都校验文件内容，无论 mtime 是否相同，只有字节完全一致才复用已有路径。成功后才记为 Accepted。评分与导出都要求有效的 run 内成功项。若检测到成片已更换，按 F5 重新加载后再操作。预览基于缩略图，高光、锐化、局部变形和修复纹理可能与全尺寸导出不同。
 
-`review.sh [RUN_DIR] [DEST_DIR]` 直接启动 `photo-review RUN_DIR --dest DIR` 并传递退出码，不再通过 stdout 传递复制路径。输出目录可在窗口修改，默认 `rundata/favorites`，相对路径基于进程工作目录（脚本运行时为脚本根目录）。首次导出时才创建目录。会话不持久化，不改写 run 和输入文件。
+`review.sh [RUN_DIR] [DEST_DIR] [--state PATH]` 直接启动 `photo-review RUN_DIR [--dest DIR] [--state PATH]` 并传递退出码，不再通过 stdout 传递复制路径。输出目录可在窗口修改，默认 `rundata/favorites`，相对路径基于进程工作目录（脚本运行时为脚本根目录）。首次导出时才创建导出目录。
+
+审阅窗口自动把编辑和决策写入 run 同级的 **`<run 目录名>.review.json`**，例如 `rundata/flow_3.review.json`。可用 `--state PATH` 指定其他文件。相对路径按进程工作目录解析，脚本和 Pipeline 使用脚本根目录。状态文件和导出目录必须位于 run 外。输入、manifest、缩略图和 target 保持原样。
+
+本地明文 JSON 含 item id、来源身份与成片绝对路径、大小、修改时间、Unix 设备号和 inode、Accept/Reject 决策、六个滑块和三种笔画，以及被隔离的旧记录。分享前请检查路径隐私。重新打开时仅自动恢复 id、来源身份和成片指纹都匹配的有效项；版本 1 状态文件需要手动迁移或丢弃旧记录。编辑后约 400 毫秒合并保存，正常退出时尝试写完。文件损坏、版本不支持或读取失败会提示并停用自动写回。详见 [审阅状态与恢复](photo-review/README.md#审阅状态与恢复)。
 
 ---
 

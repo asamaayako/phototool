@@ -57,6 +57,7 @@ pub enum Key {
     RunDirectory,
     Destination,
     ReviewDestination,
+    ReviewStatePath,
     RunReview,
     InputRawPaths,
     Tolerance,
@@ -72,6 +73,13 @@ pub enum Key {
     RecipeJson,
     JpegQuality,
     DryRun,
+    RatePreview,
+    RateMove,
+    RatePreviewHint,
+    RateMoveWarning,
+    RateInput,
+    RateArchive,
+    RateInvalidOptions,
     StatsJsonOnly,
     NoScorePrefix,
     Beauty,
@@ -86,8 +94,13 @@ pub enum Key {
     Running,
     Cancelling,
     Idle,
-    FinishedExitZero,
-    FinishedExitCode,
+    Completed,
+    PartialFailure,
+    ExecutionFailed,
+    ExitCode,
+    Signal,
+    PublishedKept,
+    ResultDirectory,
     TerminatedBySignal,
     Cancelled,
     FailedToStart,
@@ -150,43 +163,6 @@ impl I18n {
             self.text(Key::Running)
         };
         format!("{action} {label}... ({})", self.duration(elapsed))
-    }
-
-    pub fn finished(self, code: Option<i32>, elapsed: Duration) -> String {
-        let message = match code {
-            Some(0) => self.text(Key::FinishedExitZero).to_owned(),
-            Some(code) => match self.lang {
-                Lang::ZhCn => format!("已完成（退出码 {code}）"),
-                Lang::English => format!("Finished (exit {code})"),
-            },
-            None => self.text(Key::TerminatedBySignal).to_owned(),
-        };
-        format!("{message} ({})", self.duration(elapsed))
-    }
-
-    pub fn cancelled(self, elapsed: Duration) -> String {
-        format!("{} ({})", self.text(Key::Cancelled), self.duration(elapsed))
-    }
-
-    pub fn console_cancelled(self, label: &str, elapsed: Duration) -> String {
-        match self.lang {
-            Lang::ZhCn => format!("[已取消 {label}]（{}）", self.duration(elapsed)),
-            Lang::English => format!("[Cancelled {label}] ({})", self.duration(elapsed)),
-        }
-    }
-
-    pub fn console_exited(self, label: &str, exit: Option<i32>, elapsed: Duration) -> String {
-        let exit = match exit {
-            Some(code) => code.to_string(),
-            None => match self.lang {
-                Lang::ZhCn => "信号".to_owned(),
-                Lang::English => "signal".to_owned(),
-            },
-        };
-        match self.lang {
-            Lang::ZhCn => format!("[{label} 已退出：{exit}]（{}）", self.duration(elapsed)),
-            Lang::English => format!("[{label} exited: {exit}] ({})", self.duration(elapsed)),
-        }
     }
 
     pub fn failed_to_start(self, label: &str, cwd: &str, error: &str) -> String {
@@ -322,15 +298,21 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::ZhCn, Key::ReviewHeading) => "3. Review — 调整并导出",
         (Lang::English, Key::ReviewHeading) => "3. Review — adjust and export",
         (Lang::ZhCn, Key::ReviewDescription) => {
-            "运行 review.sh。run 留空时使用最新的 rundata/flow 或 rundata/flow_N，目标目录留空时使用 rundata/favorites/。调整 after 图像，使用“评分 after”，再用“导出 (A)”保存全尺寸 JPEG。“拒绝 (R)”不会保存。"
+            "运行 review.sh。run 留空时使用最新的 rundata/flow 或 rundata/flow_N，目标目录留空时使用 rundata/favorites/。在 After 上调整滑块、液化、修复和光影，评分并导出 JPEG。决策和编辑自动保存为本地明文，含目标绝对路径。仅 id 和目标指纹匹配时恢复，评分和导出提示不保留。状态文件须在 run 外，输入和 run 保持原样。"
         }
         (Lang::English, Key::ReviewDescription) => {
-            "Runs review.sh. Leave the run blank for the latest rundata/flow or rundata/flow_N and the destination blank for rundata/favorites/. Adjust the after image, use Score after, then Export (A) to save a full-size JPEG. Reject (R) saves nothing."
+            "Runs review.sh. Leave the run blank for the latest rundata/flow or rundata/flow_N and the destination blank for rundata/favorites/. Adjust After with sliders, Liquify, Heal and Dodge & Burn, score and export JPEGs. Decisions, edits and absolute target paths are saved locally in plain text outside the run. Restore requires matching IDs and target fingerprints. Scores and export notices expire. Inputs and run stay unchanged."
         }
         (Lang::ZhCn, Key::RunDirectory) => "运行目录（留空 = 最新 rundata/flow 目录）",
         (Lang::English, Key::RunDirectory) => "Run directory (blank = latest rundata/flow dir)",
         (Lang::ZhCn, Key::Destination) => "目标目录（留空 = rundata/favorites/）",
         (Lang::English, Key::Destination) => "Destination (blank = rundata/favorites/)",
+        (Lang::ZhCn, Key::ReviewStatePath) => {
+            "状态文件（--state，默认与 run 同级的 <run>.review.json）"
+        }
+        (Lang::English, Key::ReviewStatePath) => {
+            "State file (--state, default <run>.review.json beside run)"
+        }
         (Lang::ZhCn, Key::ReviewDestination) => "目标目录（--dest，默认 rundata/favorites/）",
         (Lang::English, Key::ReviewDestination) => {
             "Destination (--dest, default rundata/favorites/)"
@@ -369,6 +351,24 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::English, Key::JpegQuality) => "JPEG quality (--quality)",
         (Lang::ZhCn, Key::DryRun) => "试运行（--dry-run）",
         (Lang::English, Key::DryRun) => "Dry run (--dry-run)",
+        (Lang::ZhCn, Key::RatePreview) => "仅评分并预览",
+        (Lang::English, Key::RatePreview) => "Score and preview only",
+        (Lang::ZhCn, Key::RateMove) => "评分并移动原文件",
+        (Lang::English, Key::RateMove) => "Score and move original files",
+        (Lang::ZhCn, Key::RatePreviewHint) => "仅预览归档计划，不创建目录或移动文件。",
+        (Lang::English, Key::RatePreviewHint) => {
+            "Preview the archive plan without creating folders or moving files."
+        }
+        (Lang::ZhCn, Key::RateMoveWarning) => "将移动原文件。取消不会把已归档的文件移回原处。",
+        (Lang::English, Key::RateMoveWarning) => {
+            "Original files will move. Cancelling will not move archived files back."
+        }
+        (Lang::ZhCn, Key::RateInput) => "输入",
+        (Lang::English, Key::RateInput) => "Input",
+        (Lang::ZhCn, Key::RateArchive) => "归档目标（按分数分入 1–10 子目录）",
+        (Lang::English, Key::RateArchive) => "Archive destination (score folders 1–10)",
+        (Lang::ZhCn, Key::RateInvalidOptions) => "参数无效，无法预览归档路径。",
+        (Lang::English, Key::RateInvalidOptions) => "Check the options to preview archive paths.",
         (Lang::ZhCn, Key::StatsJsonOnly) => "仅输出 Stats JSON（--stats）",
         (Lang::English, Key::StatsJsonOnly) => "Stats JSON only (--stats)",
         (Lang::ZhCn, Key::NoScorePrefix) => "不添加分数前缀（--no-prefix）",
@@ -390,21 +390,31 @@ pub const fn translate(lang: Lang, key: Key) -> &'static str {
         (Lang::ZhCn, Key::PhotoFlowRunDirectory) => "photo-flow 运行目录",
         (Lang::English, Key::PhotoFlowRunDirectory) => "photo-flow run directory",
         (Lang::ZhCn, Key::ReviewFormDescription) => {
-            "在 review 窗口中调整 after 图像，使用 NIMA 评分并导出全尺寸 JPEG。"
+            "在 After 上调整滑块、液化、修复和光影，评分并导出 JPEG。决策和编辑自动保存为本地明文，含目标绝对路径。仅 id 和目标指纹匹配时恢复，评分和导出提示不保留。状态文件须在 run 外，输入和 run 保持原样。"
         }
         (Lang::English, Key::ReviewFormDescription) => {
-            "Adjust the after image, score it with NIMA and export full-size JPEGs in the review window."
+            "Adjust After with sliders, Liquify, Heal and Dodge & Burn, score and export JPEGs. Decisions, edits and absolute target paths are saved locally in plain text outside the run. Restore requires matching IDs and target fingerprints. Scores and export notices expire. Inputs and run stay unchanged."
         }
         (Lang::ZhCn, Key::Running) => "运行中",
         (Lang::English, Key::Running) => "Running",
-        (Lang::ZhCn, Key::Cancelling) => "正在取消",
-        (Lang::English, Key::Cancelling) => "Cancelling",
+        (Lang::ZhCn, Key::Cancelling) => "正在停止",
+        (Lang::English, Key::Cancelling) => "Stopping",
         (Lang::ZhCn, Key::Idle) => "空闲",
         (Lang::English, Key::Idle) => "Idle",
-        (Lang::ZhCn, Key::FinishedExitZero) => "已完成（退出码 0）",
-        (Lang::English, Key::FinishedExitZero) => "Finished (exit 0)",
-        (Lang::ZhCn, Key::FinishedExitCode) => "已完成",
-        (Lang::English, Key::FinishedExitCode) => "Finished",
+        (Lang::ZhCn, Key::Completed) => "已完成",
+        (Lang::English, Key::Completed) => "Completed",
+        (Lang::ZhCn, Key::PartialFailure) => "部分失败",
+        (Lang::English, Key::PartialFailure) => "Partial failure",
+        (Lang::ZhCn, Key::ExecutionFailed) => "执行失败",
+        (Lang::English, Key::ExecutionFailed) => "Failed",
+        (Lang::ZhCn, Key::ExitCode) => "退出码",
+        (Lang::English, Key::ExitCode) => "exit",
+        (Lang::ZhCn, Key::Signal) => "信号",
+        (Lang::English, Key::Signal) => "signal",
+        (Lang::ZhCn, Key::PublishedKept) => "，已发布的文件保留",
+        (Lang::English, Key::PublishedKept) => ". Published files are kept.",
+        (Lang::ZhCn, Key::ResultDirectory) => "输出目录",
+        (Lang::English, Key::ResultDirectory) => "Output directory",
         (Lang::ZhCn, Key::TerminatedBySignal) => "被信号终止",
         (Lang::English, Key::TerminatedBySignal) => "Terminated by signal",
         (Lang::ZhCn, Key::Cancelled) => "已取消",

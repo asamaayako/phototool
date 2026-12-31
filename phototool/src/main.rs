@@ -20,9 +20,13 @@ review.sh from the repository or release-package root; the tool tabs expose
 each CLI. PHOTOTOOL_WORKER passes arguments and exit status through to one tool.
 
 Review opens a native window. Adjust exposure, contrast, saturation, temperature,
-tint and sharpness on the after image. Score after uses NIMA. Export (A) saves
+tint and sharpness, then Liquify, Heal and Dodge & Burn on After. Score after uses NIMA. Export (A) saves
 full-size JPEGs with cp-dedup naming in --dest (default rundata/favorites). Review
-does not print paths to stdout for copying.
+does not print paths to stdout for copying. Both launch paths accept --state PATH.
+Local plain-text <run>.review.json beside the run stores IDs, target fingerprints
+(including absolute paths), decisions, sliders and strokes. Only matching IDs and
+fingerprints restore. Scores and export notices expire. State must stay outside
+the run. Inputs, thumbnails, manifest and targets remain unchanged.
 For tool help:
     PHOTOTOOL_WORKER=photo-retouch phototool --help",
         version = env!("CARGO_PKG_VERSION")

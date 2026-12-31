@@ -5,28 +5,28 @@
 //! 自包含 run 目录。检测和 NIMA 都复用
 //! `photo-retouch` 子进程，不重新实现，也不联网。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions, TryLockError};
-use std::io::{BufWriter, Write};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
 
 pub const DEFAULT_INPUT: &str = "rundata/picked";
 pub const DEFAULT_OUT_BASE: &str = "rundata/flow";
-pub const THUMB_MAX_EDGE: u32 = 480;
+#[path = "../../shared/flow_preview.rs"]
+mod preview;
+pub use preview::{PixelSource, THUMB_MAX_EDGE};
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const REPORT_FILE: &str = "retouch-report.jsonl";
 pub const MANIFEST_VERSION: u32 = 1;
-const THUMB_QUALITY: u8 = 85;
 
 /// 与 photo-rate 的固定锚点保持一致，用于把 NIMA 原分映射成 1–10 参考分。
 const PHOTO_RATE_LOW: f32 = 3.50;
@@ -118,10 +118,9 @@ fn parse_unit(value: &str) -> std::result::Result<f32, String> {
     Ok(amount)
 }
 
-#[derive(Debug, Clone)]
-pub struct Group {
-    pub files: Vec<PathBuf>,
-}
+#[path = "../../shared/retouch_inputs.rs"]
+mod inputs;
+pub use inputs::{Group, collect_groups, group_key, jpg_extension, raw_extension};
 
 impl Group {
     pub fn jpgs(&self) -> impl Iterator<Item = &PathBuf> {
@@ -143,6 +142,8 @@ pub struct Manifest {
 pub struct ManifestItem {
     pub id: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_source: Option<PixelSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,
     pub target: Option<String>,
@@ -294,6 +295,8 @@ fn pending_groups(
 #[serde(deny_unknown_fields)]
 struct ReportLine {
     source: PathBuf,
+    #[serde(default)]
+    pixel_source: Option<PixelSource>,
     target: Option<PathBuf>,
     status: String,
     nima_before: Option<f32>,
@@ -308,11 +311,56 @@ struct ReportLine {
     error: Option<String>,
 }
 
+// 只有独占创建成功的目录才有清理权。即使上一次运行中断，也不接管其目录。
+struct ScratchDir {
+    path: PathBuf,
+    is_job: bool,
+}
+
+impl ScratchDir {
+    fn in_run(root: &Path) -> io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let random = RandomState::new();
+        for attempt in 0u64.. {
+            let path = root.join(format!(".photo-flow-{:016x}", random.hash_one(attempt)));
+            match builder.create(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        is_job: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // 父目录只在空时删除，不能连带清理未成功领取的任务目录。
+        let result = if self.is_job {
+            fs::remove_dir_all(&self.path)
+        } else {
+            fs::remove_dir(&self.path)
+        };
+        if let Err(e) = result {
+            eprintln!("photo-flow: 清理临时目录失败 {}：{e}", self.path.display());
+        }
+    }
+}
+
 struct RunPaths {
     root: PathBuf,
     retouched: PathBuf,
     thumbs: PathBuf,
-    temp: PathBuf,
+    // 子目录需先于 temp 父目录释放。
+    raw_previews: Option<ScratchDir>,
+    temp: OnceLock<io::Result<ScratchDir>>,
     report: PathBuf,
 }
 
@@ -321,85 +369,23 @@ impl RunPaths {
         Self {
             retouched: root.join("retouched"),
             thumbs: root.join("thumbs"),
-            temp: root.join(".tmp"),
+            raw_previews: None,
+            temp: OnceLock::new(),
             report,
             root,
         }
     }
-}
 
-pub fn raw_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["arw", "cr2", "cr3"]
-                .iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        })
-}
-
-pub fn jpg_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
-}
-
-fn supported(path: &Path) -> bool {
-    raw_extension(path) || jpg_extension(path)
-}
-
-pub fn group_key(path: &Path) -> (PathBuf, String) {
-    let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let stem = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    (parent, stem)
-}
-
-/// 与 photo-retouch 相同的 parent + 小写 stem 分组语义。
-pub fn collect_groups(paths: &[PathBuf]) -> Result<Vec<Group>> {
-    let mut map: BTreeMap<(PathBuf, String), Vec<PathBuf>> = BTreeMap::new();
-    let mut add = |path: &Path| {
-        map.entry(group_key(path))
-            .or_default()
-            .push(path.to_path_buf());
-    };
-
-    for input in paths {
-        if input.is_file() {
-            if supported(input) {
-                add(input);
-            } else {
-                bail!("不支持的文件类型：{}", input.display());
-            }
-        } else if input.is_dir() {
-            for entry in WalkDir::new(input).sort_by_file_name() {
-                let entry = entry.with_context(|| format!("遍历失败：{}", input.display()))?;
-                if entry.file_type().is_file() && supported(entry.path()) {
-                    add(entry.path());
-                }
-            }
-        } else {
-            bail!("路径不存在：{}", input.display());
-        }
+    fn before_dir(&self, id: &str) -> Result<ScratchDir> {
+        let root = self
+            .temp
+            .get_or_init(|| ScratchDir::in_run(&self.root))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{}：{e}", self.root.display()))?;
+        let path = root.path.join(format!("before-{id}"));
+        fs::create_dir(&path).with_context(|| path.display().to_string())?;
+        Ok(ScratchDir { path, is_job: true })
     }
-
-    let mut groups: Vec<Group> = map
-        .into_values()
-        .map(|mut files| {
-            files.sort();
-            files.dedup();
-            Group { files }
-        })
-        .collect();
-    groups.sort_by(|a, b| a.files[0].cmp(&b.files[0]));
-
-    if groups.is_empty() {
-        bail!("没有找到可修图的图片（支持 .arw/.cr2/.cr3/.jpg/.jpeg）");
-    }
-    Ok(groups)
 }
 
 /// 主动新建目录时，取 base 或下一个未使用的 `<base>_1`、`<base>_2`……
@@ -436,7 +422,12 @@ fn next_report_path(root: &Path) -> PathBuf {
     unreachable!("u32 范围内一定存在未使用报告名")
 }
 
-fn load_manifest(root: &Path) -> Result<Option<Manifest>> {
+struct ExistingManifest {
+    parsed: Manifest,
+    original: String,
+}
+
+fn load_manifest(root: &Path) -> Result<Option<ExistingManifest>> {
     let path = root.join(MANIFEST_FILE);
     if !path.exists() {
         return Ok(None);
@@ -459,23 +450,32 @@ fn load_manifest(root: &Path) -> Result<Option<Manifest>> {
             bail!("已有 manifest 的 item id 重复：{}", item.id);
         }
     }
-    Ok(Some(manifest))
+    Ok(Some(ExistingManifest {
+        parsed: manifest,
+        original: text,
+    }))
+}
+
+// 校验和增量匹配使用强类型清单。追加时保留锁内读取的原始 v1 字段，
+// 包括旧条目和指纹中的扩展，不将未知字段用于路径或复用决策。
+fn merge_manifest(existing: Option<ExistingManifest>, items: Vec<ManifestItem>) -> Result<String> {
+    let Some(previous) = existing else {
+        return Ok(serde_json::to_string_pretty(&Manifest {
+            version: MANIFEST_VERSION,
+            items,
+        })?);
+    };
+    let mut document: serde_json::Value = serde_json::from_str(&previous.original)?;
+    let history = document["items"]
+        .as_array_mut()
+        .context("manifest.items 不是数组")?;
+    for item in items {
+        history.push(serde_json::to_value(item)?);
+    }
+    Ok(serde_json::to_string_pretty(&document)?)
 }
 
 /// 新项从已有数字 id、已有缩略图数字前缀的最大值之后开始，避免旧项被覆盖。
-fn merge_manifest(existing: Option<Manifest>, items: Vec<ManifestItem>) -> Manifest {
-    match existing {
-        Some(mut previous) => {
-            previous.items.extend(items);
-            previous
-        }
-        None => Manifest {
-            version: MANIFEST_VERSION,
-            items,
-        },
-    }
-}
-
 fn next_item_start(manifest: Option<&Manifest>, root: &Path) -> Result<u64> {
     let mut max_id = 0u64;
     if let Some(manifest) = manifest {
@@ -569,8 +569,19 @@ fn retouch_command(retouch: &Path, args: &Args, paths: &RunPaths) -> Command {
 }
 
 /// 返回 true 表示 photo-retouch 有单组失败（退出码 1）。
-fn run_retouch(retouch: &Path, args: &Args, paths: &RunPaths) -> Result<bool> {
+fn run_retouch(retouch: &Path, args: &Args, paths: &RunPaths, has_history: bool) -> Result<bool> {
     let mut command = retouch_command(retouch, args, paths);
+    // 单写锁覆盖子进程和清单替换。只传清单路径，不把整批历史文件名塞进 argv。
+    if has_history {
+        command.env("PHOTO_FLOW_MANIFEST", paths.root.join(MANIFEST_FILE));
+    } else {
+        command.env_remove("PHOTO_FLOW_MANIFEST");
+    }
+    if let Some(dir) = &paths.raw_previews {
+        command.env(preview::BEFORE_DIR_ENV, &dir.path);
+    } else {
+        command.env_remove(preview::BEFORE_DIR_ENV);
+    }
     let status = if args.verbose {
         // 让子进程直接继承终端，检测和逐组日志才能实时出现。
         command
@@ -638,49 +649,8 @@ fn load_oriented(path: &Path) -> Result<DynamicImage> {
     Ok(image)
 }
 
-fn resized(image: &DynamicImage, max_edge: u32) -> DynamicImage {
-    let (width, height) = (image.width(), image.height());
-    let longest = width.max(height);
-    if longest <= max_edge {
-        return image.clone();
-    }
-    let scale = f64::from(max_edge) / f64::from(longest);
-    let target_width = ((f64::from(width) * scale).round() as u32).max(1);
-    let target_height = ((f64::from(height) * scale).round() as u32).max(1);
-    image.resize_exact(
-        target_width,
-        target_height,
-        image::imageops::FilterType::Lanczos3,
-    )
-}
-
 fn write_thumbnail(source: &Path, dest: &Path) -> Result<()> {
-    let image = load_oriented(source)?;
-    let thumb = resized(&image, THUMB_MAX_EDGE).to_rgb8();
-    let result = (|| -> Result<()> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .with_context(|| format!("创建缩略图失败：{}", dest.display()))?;
-        let mut writer = BufWriter::new(file);
-        JpegEncoder::new_with_quality(&mut writer, THUMB_QUALITY)
-            .write_image(
-                thumb.as_raw(),
-                thumb.width(),
-                thumb.height(),
-                ExtendedColorType::Rgb8,
-            )
-            .with_context(|| format!("编码缩略图失败：{}", dest.display()))?;
-        writer
-            .flush()
-            .with_context(|| format!("刷新缩略图失败：{}", dest.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(dest);
-    }
-    result
+    preview::save_thumbnail(&load_oriented(source)?, dest)
 }
 
 fn thumbnail_or_warn(
@@ -734,28 +704,24 @@ fn fetch_stats(
     value.is_object().then_some(value)
 }
 
-/// 在 run 目录内的临时子目录真实显影 RAW；返回临时 JPEG 路径。
+/// 每组独占一个显影目录，缩略图完成或显影失败后立即释放全尺寸临时图。
 fn develop_before(
     develop: &Path,
     raw: &Path,
     recipe: Option<&Path>,
-    temp_root: &Path,
+    paths: &RunPaths,
     id: &str,
     stderr: &mut dyn Write,
-) -> Option<PathBuf> {
-    let job = temp_root.join(format!("before-{id}"));
-    if !job.is_dir()
-        && let Err(error) = fs::create_dir(&job)
-    {
-        let _ = writeln!(
-            stderr,
-            "photo-flow: 创建临时显影目录失败 {}：{error}",
-            job.display()
-        );
-        return None;
-    }
+) -> Option<String> {
+    let job = match paths.before_dir(id) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = writeln!(stderr, "photo-flow: 创建临时显影目录失败：{e:#}");
+            return None;
+        }
+    };
     let mut command = Command::new(develop);
-    command.arg(raw).arg("-o").arg(&job);
+    command.arg(raw).arg("-o").arg(&job.path);
     if let Some(recipe) = recipe {
         command.arg("--recipe").arg(recipe);
     }
@@ -767,25 +733,30 @@ fn develop_before(
                 "photo-flow: 启动 photo-develop 显影失败 {}：{error}",
                 raw.display()
             );
-            let _ = fs::remove_dir_all(&job);
             return None;
         }
     };
     if !output.status.success() {
         let _ = stderr.write_all(&output.stderr);
         let _ = stderr.flush();
-        let _ = fs::remove_dir_all(&job);
         return None;
     }
-    let jpg = fs::read_dir(&job)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .find(|path| jpg_extension(path));
-    if jpg.is_none() {
-        let _ = fs::remove_dir_all(&job);
+    // photo-develop 对每个成功输入向 stdout 输出一行目标路径。
+    let reported = String::from_utf8_lossy(&output.stdout);
+    let jpg = Path::new(reported.trim_end_matches(['\r', '\n']));
+    if jpg.parent() != Some(&job.path)
+        || !jpg_extension(jpg)
+        || !jpg.symlink_metadata().is_ok_and(|meta| meta.is_file())
+    {
+        let _ = writeln!(
+            stderr,
+            "photo-flow: 显影未返回有效的临时 JPEG：{}",
+            raw.display()
+        );
+        return None;
     }
-    jpg
+    let dest = paths.thumbs.join(format!("{id}-before.jpg"));
+    thumbnail_or_warn(jpg, &dest, &paths.root, stderr)
 }
 
 fn raw_stats_for(
@@ -803,6 +774,67 @@ fn raw_stats_for(
         }
     }
     first
+}
+
+fn before_thumbnail(
+    paths: &RunPaths,
+    record: &ReportLine,
+    args: &Args,
+    develop: Option<&Path>,
+    id: &str,
+    stderr: &mut dyn Write,
+) -> Option<String> {
+    // 旧 JSONL 没有 pixel_source，按当时的选片规则兼容 JPEG 和 --raw。
+    let pixels = record.pixel_source.unwrap_or_else(|| {
+        if jpg_extension(&record.source) {
+            PixelSource::Jpeg
+        } else if args.raw {
+            PixelSource::DevelopedRaw
+        } else {
+            PixelSource::EmbeddedPreview
+        }
+    });
+    let dest = paths.thumbs.join(format!("{id}-before.jpg"));
+    if pixels == PixelSource::Jpeg {
+        return thumbnail_or_warn(&record.source, &dest, &paths.root, stderr);
+    }
+
+    // 只从本次独占的目录按成片文件名取图，不接受报告指定的任意暂存路径。
+    if let Some(dir) = &paths.raw_previews
+        && let Some(name) = record.target.as_deref().and_then(Path::file_name)
+    {
+        let staged = dir.path.join(name);
+        if staged.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let result = fs::read(&staged)
+                .with_context(|| format!("读取 RAW before 失败：{}", staged.display()))
+                .and_then(|bytes| preview::write_encoded(&bytes, &dest));
+            return match result {
+                Ok(()) => Some(relative_display(&dest, &paths.root)),
+                Err(e) => {
+                    let _ = writeln!(stderr, "photo-flow: 无法生成 before 缩略图：{e:#}");
+                    None
+                }
+            };
+        }
+    }
+    if pixels == PixelSource::DevelopedRaw {
+        return develop_before(
+            develop?,
+            &record.source,
+            args.develop_recipe.as_deref(),
+            paths,
+            id,
+            stderr,
+        );
+    }
+    if record.status == "ok" {
+        let _ = writeln!(
+            stderr,
+            "photo-flow: 缺少 RAW 内嵌预览缩略图，请检查配套的 photo-retouch：{}",
+            record.source.display()
+        );
+    }
+    None
 }
 
 fn build_item(
@@ -861,37 +893,7 @@ fn build_item(
         }
     }
 
-    // 用 photo-retouch 报告里实际选中的来源生成 before；--raw 的 RAW 组
-    // 必须走同一份显影图，不能拿同组相机 JPG 冒充 before，否则前后不是同一张底片。
-    let before_thumb = if jpg_extension(&record.source) {
-        let dest = paths.thumbs.join(format!("{id}-before.jpg"));
-        thumbnail_or_warn(&record.source, &dest, &paths.root, stderr)
-    } else {
-        match develop {
-            Some(develop_bin) => {
-                let developed = develop_before(
-                    develop_bin,
-                    &record.source,
-                    args.develop_recipe.as_deref(),
-                    &paths.temp,
-                    id,
-                    stderr,
-                );
-                let result = developed.as_deref().and_then(|image| {
-                    let dest = paths.thumbs.join(format!("{id}-before.jpg"));
-                    thumbnail_or_warn(image, &dest, &paths.root, stderr)
-                });
-                if let Some(image) = &developed {
-                    let _ = fs::remove_file(image);
-                    if let Some(parent) = image.parent() {
-                        let _ = fs::remove_dir(parent);
-                    }
-                }
-                result
-            }
-            None => None,
-        }
-    };
+    let before_thumb = before_thumbnail(paths, record, args, develop, id, stderr);
 
     let raw_stats = raw_stats_for(
         develop,
@@ -903,6 +905,7 @@ fn build_item(
     ManifestItem {
         id: id.to_string(),
         source: record.source.to_string_lossy().replace('\\', "/"),
+        pixel_source: record.pixel_source,
         fingerprint: pending.fingerprint,
         target,
         recipe: recipe_rel,
@@ -932,11 +935,6 @@ fn build_items(
     report: &[ReportLine],
     first_id: u64,
 ) -> Result<Vec<ManifestItem>> {
-    if develop.is_some() && report.iter().any(|r| !jpg_extension(&r.source)) {
-        // 仅主线程创建共享父目录。失败时仍由 develop_before 按组告警并保留空字段。
-        let _ = fs::create_dir_all(&paths.temp);
-    }
-
     let jobs = usize::from(args.jobs).min(pending.len());
     let tasks = pending.into_iter().zip(report).enumerate();
     let build = |(index, (group, record)), stderr: &mut dyn Write| {
@@ -1082,28 +1080,39 @@ impl RunSummary {
 }
 
 pub fn run(mut args: Args) -> Result<u8> {
-    let groups = collect_groups(&args.paths)?;
     let base = args
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_OUT_BASE));
     let base = absolute(&base)?;
+    inputs::check_output(&args.paths, &base)?;
     let root = if args.new_out {
-        next_out_dir(&base)
+        let next = next_out_dir(&base);
+        if next != base {
+            inputs::check_output(&args.paths, &next)?;
+        }
+        next
     } else {
         base
     };
     if root.exists() && !root.is_dir() {
         bail!("输出路径存在但不是目录：{}", root.display());
     }
+    // 复用旧 run 时，子目录可能通过链接指回输入树。
+    for child in ["retouched", "thumbs"] {
+        let path = root.join(child);
+        if path.is_symlink() {
+            inputs::check_output(&args.paths, &path)?;
+        }
+    }
+    let groups = collect_groups(&args.paths)?;
     fs::create_dir_all(&root).with_context(|| format!("创建 run 目录失败：{}", root.display()))?;
     let _run_lock = RunLock::acquire(&root)?;
 
-    let existing_manifest = load_manifest(&root)?;
+    let existing = load_manifest(&root)?;
+    let existing_manifest = existing.as_ref().map(|m| &m.parsed);
     if args.verbose {
-        let count = existing_manifest
-            .as_ref()
-            .map_or(0, |manifest| manifest.items.len());
+        let count = existing_manifest.map_or(0, |manifest| manifest.items.len());
         eprintln!(
             "photo-flow: {} 组输入，run 目录 {}（已有 manifest {} 项）",
             groups.len(),
@@ -1112,7 +1121,7 @@ pub fn run(mut args: Args) -> Result<u8> {
         );
     }
     let total = groups.len();
-    let pending = pending_groups(groups, &args, &root, existing_manifest.as_ref());
+    let pending = pending_groups(groups, &args, &root, existing_manifest);
     let skipped = total - pending.len();
     if pending.is_empty() {
         let summary = RunSummary::from_items(&[], skipped);
@@ -1127,20 +1136,23 @@ pub fn run(mut args: Args) -> Result<u8> {
             .collect();
     }
 
-    let first_id = next_item_start(existing_manifest.as_ref(), &root)?;
+    let first_id = next_item_start(existing_manifest, &root)?;
     first_id
         .checked_add((pending.len() - 1) as u64)
         .context("item id 已用尽")?;
     let report = next_report_path(&root);
-    let paths = RunPaths::new(root, report);
+    let mut paths = RunPaths::new(root, report);
 
     let retouch = sibling_binary("photo-retouch")?;
     let develop = sibling_binary("photo-develop").ok();
-    if develop.is_none() && pending.iter().any(|p| p.group.raws().next().is_some()) {
-        eprintln!("photo-flow: 同目录未找到 photo-develop，raw_stats 与 RAW before 将为 null");
+    if pending.iter().any(|p| p.group.raws().next().is_some()) {
+        paths.raw_previews = Some(paths.before_dir("retouch")?);
+        if develop.is_none() {
+            eprintln!("photo-flow: 同目录未找到 photo-develop，raw_stats 将为 null");
+        }
     }
 
-    let child_had_failure = run_retouch(&retouch, &args, &paths)?;
+    let child_had_failure = run_retouch(&retouch, &args, &paths, existing_manifest.is_some())?;
     let report_text = fs::read_to_string(&paths.report)
         .with_context(|| format!("读取 JSONL 报告失败：{}", paths.report.display()))?;
     let report = parse_report(&report_text)?;
@@ -1174,11 +1186,8 @@ pub fn run(mut args: Args) -> Result<u8> {
     )?;
 
     let summary = RunSummary::from_items(&items, skipped);
-    let manifest = merge_manifest(existing_manifest, items);
-    let manifest_json = serde_json::to_string_pretty(&manifest).context("序列化 manifest 失败")?;
+    let manifest_json = merge_manifest(existing, items).context("序列化 manifest 失败")?;
     write_manifest(&paths.root.join(MANIFEST_FILE), manifest_json.as_bytes())?;
-
-    let _ = fs::remove_dir_all(&paths.temp);
 
     let failed = child_had_failure || summary.failed > 0;
     let _ = writeln!(
@@ -1192,7 +1201,8 @@ pub fn run(mut args: Args) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgb;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgb};
     use std::fs::File;
     use tempfile::TempDir;
 
@@ -1232,6 +1242,7 @@ mod tests {
         ManifestItem {
             id: id.to_owned(),
             source: format!("{id}.JPG"),
+            pixel_source: None,
             fingerprint: None,
             target: None,
             recipe: None,
@@ -1388,12 +1399,19 @@ mod tests {
         };
         assert_eq!(next_item_start(Some(&existing), root).unwrap(), 8);
 
-        let merged = merge_manifest(Some(existing), vec![sample_item("0008")]);
+        fs::write(
+            root.join(MANIFEST_FILE),
+            serde_json::to_vec(&existing).unwrap(),
+        )
+        .unwrap();
+        let json = merge_manifest(load_manifest(root).unwrap(), vec![sample_item("0008")]).unwrap();
+        let merged: Manifest = serde_json::from_str(&json).unwrap();
         assert_eq!(merged.version, MANIFEST_VERSION);
         let ids: Vec<&str> = merged.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["0002", "0008"]);
 
-        let first = merge_manifest(None, vec![sample_item("0001")]);
+        let json = merge_manifest(None, vec![sample_item("0001")]).unwrap();
+        let first: Manifest = serde_json::from_str(&json).unwrap();
         assert_eq!(first.items.len(), 1);
 
         fs::write(thumbs.join(format!("{}-before.jpg", u64::MAX)), b"old").unwrap();
@@ -1420,6 +1438,20 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".manifest.json.tmp-")
         }));
+    }
+
+    #[test]
+    fn existing_job_directory_is_never_claimed_or_cleaned() {
+        let temp = TempDir::new().unwrap();
+        let paths = RunPaths::new(temp.path().into(), temp.path().join(REPORT_FILE));
+        let job = paths.before_dir("0001").unwrap();
+        let other = job.path.with_file_name("before-0002");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("sentinel"), b"other").unwrap();
+        assert!(paths.before_dir("0002").is_err());
+        drop(job);
+        drop(paths);
+        assert_eq!(fs::read(other.join("sentinel")).unwrap(), b"other");
     }
 
     #[test]
@@ -1526,7 +1558,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nif [ \"$2\" = \"-o\" ]; then\n  mkdir -p \"$3\"\n  cp '{}' \"$3/fake.jpg\"\nfi\nexit 0\n",
+                "#!/bin/sh\nif [ \"$2\" = \"-o\" ]; then\n  cp '{}' \"$3/fake.jpg\"\n  echo \"$3/fake.jpg\"\nfi\nexit 0\n",
                 developed.display()
             ),
         )
@@ -1540,6 +1572,7 @@ mod tests {
         };
         let record = ReportLine {
             source: raw_source,
+            pixel_source: None,
             target: None,
             status: "error".to_owned(),
             nima_before: None,
@@ -1592,6 +1625,21 @@ mod tests {
                 !enabled
             );
         }
+    }
+
+    #[test]
+    fn thumbnail_collision_preserves_existing_bytes() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source.jpg");
+        let dest = temp.path().join("after.jpg");
+        write_jpeg(&source, 32, 16);
+        fs::write(&dest, b"existing thumbnail").unwrap();
+        let error = write_thumbnail(&source, &dest).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"existing thumbnail");
     }
 
     #[test]

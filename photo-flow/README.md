@@ -2,7 +2,7 @@
 
 `photo-flow` 是一条命令的批量修图工作流：递归收集 JPEG / RAW，按 `photo-retouch` 的 parent+stem 语义分组，调用同目录的 `photo-retouch` 完成检测、NIMA 选档、局部效果和全尺寸输出，再补齐 before/after 缩略图、RAW 显影统计与严格 `manifest.json`。所有处理都在本地 CPU 上完成，不联网，不移动或改写输入。默认增量复用 `rundata/flow/`，跳过已成功完成且结果齐全的组。
 
-它不重新实现人脸检测或 NIMA：检测、候选选择和最终修图都在 `photo-retouch` 子进程里完成；真实 RAW 显影统计与 before 临时图由 `photo-develop` 子进程完成。`photo-flow` 只负责编排和文件布局。
+`photo-retouch` 负责检测、NIMA 选档、修图和 RAW before 缩略图。`photo-develop --stats` 提供可选的 RAW 显影统计。
 
 ## 用法
 
@@ -36,6 +36,8 @@
 ```
 
 `photo-retouch` 与 `photo-develop` 从 `photo-flow` 自身可执行文件所在目录查找，因此预编译包解压后直接运行 `bin/photo-flow` 即可；从源码构建则使用 `target/release/photo-flow`。
+
+递归输入目录与输出目录必须分开。相同或互相包含时退出码为 2，例如请用 `photo-flow photos -o flow`。递归扫描跳过含 `.photo-flow.lock` 的 run，也跳过含 `manifest.json` 且有 `retouched/` 或 `thumbs/` 的旧 run。要再次修某张成片，可直接指定它的文件路径。
 
 ## 选项
 
@@ -98,6 +100,7 @@ photo-flow: 处理 3 组，跳过 5 组，本次新增 3 项，成功 2 项，�
 | --- | --- |
 | `id` | 组序号，如 `0001`；同时用于缩略图文件名和审阅项标识 |
 | `source` | 实际用于修图的输入路径（来自 JSONL 报告） |
+| `pixel_source` | 可选，实际解码方式为 `jpeg`、`embedded_preview` 或 `developed_raw`。旧项可缺省 |
 | `fingerprint` | 可选，记录组内全部输入文件和请求的修图参数，用于增量复用 |
 | `target` | 全尺寸结果 JPEG，相对 run 目录；失败时 `null` |
 | `recipe` | 同名配方 JSON，相对 run 目录；失败时 `null` |
@@ -117,15 +120,17 @@ photo-flow: 处理 3 组，跳过 5 组，本次新增 3 项，成功 2 项，�
 
 - 默认输出固定为 `rundata/flow/`；已有 `rundata/flow/` 时不再报错，也不自动新建 `rundata/flow_1`。要按旧行为新建独立目录，显式加 `--new-out`（有 `-o` 时把 `-o` 的值当作基名）。
 - 复用目录前会读取并严格校验已有 `manifest.json`：版本必须为 1，不能有重复 item id；无效时退出码 2，且不启动修图。若目录没有 manifest，则按新 manifest 生成。
-- 新 item id 从已有数字 id 和 `thumbs` 数字前缀的最大值 +1 开始，缩略图不会覆盖旧图。全尺寸图片/配方重名时由 `photo-retouch` 保留旧文件并加 `_1`、`_2` 后缀；报告重名时另取编号；`manifest.json` 用临时文件原子替换。
+- 新 item id 从已有数字 id 和 `thumbs` 数字前缀的最大值 +1 开始。请配套更新同目录的 `photo-retouch`。它会避开磁盘已有文件和清单中全部历史 `target`、`recipe` 路径，即使旧成片和配方都已移走，新文件也会继续加 `_1`、`_2` 等后缀。报告重名时另取编号，`manifest.json` 用临时文件原子替换。
 - 默认在历史中查找指纹相同、`status` 为 `ok` 且 `target`、`before_thumb`、`after_thumb` 三个文件都存在的条目。匹配的组不再修图，也不写入本次报告或追加清单项。仅有失败记录或结果缺失的组会重试。历史失败不会影响本次退出码。
 - 指纹包括组内所有 RAW 和 JPEG，以及 `--raw`、`--develop-recipe`、`--alpha`（区分自动和手动）、`--beauty`、`--eyes`、`--background` 和 `--model`。输入、配方和模型文件按规范化绝对路径、大小和修改时间识别。新增同组文件也会触发重跑。如果修改内容后保留了文件大小和修改时间，请用 `--force`。
-- 旧版 version 1 清单没有指纹时仍可读取，旧项和 id 保留。缺少指纹的条目不能用于跳过，首次重跑会追加带指纹的新项。`--force` 也保留历史并追加新项。
+- 旧版 version 1 清单没有指纹时仍可读取，追加时保留旧项、id 和清单中的扩展字段。缺少指纹的条目不能用于跳过，首次重跑会追加带指纹的新项。`--force` 也保留历史并追加新项。
 - 同一个 run 目录同一时刻只允许一个 `photo-flow`：目录内有操作系统文件锁 `.photo-flow.lock`，第二个进程会退出码 2。进程退出或崩溃时锁自动释放，锁文件本身会保留；不要手工删除它来绕过并发保护。
 
 ### before 与 raw_stats
 
-- before 以 `photo-retouch` 报告里实际选中的 `source` 为准，和 after 使用同一来源：`--raw` 的 RAW 组调用 `photo-develop`（同一显影配方）生成临时真实显影图再缩略，不会再拿同组相机 JPG 充当 before；如果实际来源是 JPG 才直接缩略该 JPG。临时显影图随后删除。
+- before 依据报告中的 `source` 和 `pixel_source` 生成。选中 JPEG 时直接缩略该 JPEG。选中 RAW 时，Retouch 从已校正方向、尚未应用修图效果的底图生成缩略图。默认用内嵌预览，`--raw` 用真实显影图。缺少 RAW 统计不影响预览。
+- Flow 在 run 内独占创建随机临时目录接收 RAW before，只清理本次创建的目录。旧报告没有暂存图时，只有真实显影模式会调用 `photo-develop` 按同一配方补图。内嵌预览缺失时会告警，建议配套更新 Retouch。
+- 已有完整的 v1 条目仍按指纹复用。若旧版生成的 before 与成片来源不同，可用 `--force` 追加修正后的结果。
 - after 一律从最终 retouched JPEG 生成。
 - 缩略图最长边 480，保持宽高比，不放大小图。
 - 对待处理组中的每个 RAW 调用一次 `photo-develop --stats`（有 `--develop-recipe` 时透传）。`raw_stats` 保存返回的 JSON 对象；失败时 `null`，不会让整批崩溃。

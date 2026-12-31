@@ -68,6 +68,7 @@ pub struct PipelineForm {
     pub flow_verbose: bool,
     pub review_run: String,
     pub review_dest: String,
+    pub review_state: String,
 }
 
 impl Default for PipelineForm {
@@ -83,6 +84,7 @@ impl Default for PipelineForm {
             flow_verbose: false,
             review_run: String::new(),
             review_dest: String::new(),
+            review_state: String::new(),
         }
     }
 }
@@ -118,7 +120,11 @@ impl PipelineForm {
                 push_value(&mut args, "--jobs", &self.flow_jobs);
                 Ok(args)
             }
-            PipelineStage::Review => self.review_args(root),
+            PipelineStage::Review => {
+                let mut args = self.review_args(root)?;
+                push_value(&mut args, "--state", &self.review_state);
+                Ok(args)
+            }
         }
     }
 
@@ -246,6 +252,7 @@ mod tests {
             flow_verbose: true,
             review_run: "flow 2".to_owned(),
             review_dest: "favorites".to_owned(),
+            review_state: "custom state.json".to_owned(),
         };
         assert_eq!(
             form.args(PipelineStage::Pick, None).unwrap(),
@@ -268,7 +275,19 @@ mod tests {
         );
         assert_eq!(
             form.args(PipelineStage::Review, None).unwrap(),
-            ["flow 2", "favorites"]
+            ["flow 2", "favorites", "--state", "custom state.json"]
+        );
+    }
+
+    #[test]
+    fn state_override_alone_keeps_script_run_and_destination_defaults() {
+        let form = PipelineForm {
+            review_state: "saved.json".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            form.args(PipelineStage::Review, None).unwrap(),
+            ["--state", "saved.json"]
         );
     }
 

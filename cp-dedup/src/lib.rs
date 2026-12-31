@@ -3,5 +3,6 @@
 //! 命令行入口与参数定义在 `cli` 模块中，经这里统一公开。
 
 mod cli;
+mod photo_groups;
 
 pub use cli::{Args, CopyOutcome, copy_dedup, copy_dedup_verified, publish_staged, run};

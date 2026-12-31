@@ -1,11 +1,14 @@
 //! Spot Healing on the final, uncropped After image. Keep only normalized
 //! paths in the session. Re-select a donor at the resolution being rendered.
-use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
+use eframe::egui::{Pos2, Rect, vec2};
 use image::{RgbImage, math::Rect as PixelRect};
 
 use crate::adjust::{MAX_RADIUS, MIN_RADIUS};
+use crate::brush::{Segment, pixel_bounds, valid_settings};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Heal {
     pub strokes: Vec<Stroke>,
 }
@@ -15,17 +18,32 @@ impl Heal {
         self.strokes.is_empty()
     }
 
-    pub fn apply(&self, mut image: RgbImage) -> RgbImage {
+    pub fn valid(&self) -> bool {
+        self.strokes.iter().all(|s| {
+            valid_settings(s.radius, s.strength)
+                && !s.segments.is_empty()
+                && s.segments.iter().all(Segment::valid)
+        })
+    }
+
+    pub fn apply_with_count(&self, mut image: RgbImage) -> (RgbImage, usize) {
+        let mut effective = 0;
         for stroke in &self.strokes {
-            stroke.apply(&mut image);
+            effective += usize::from(stroke.apply(&mut image));
         }
-        image
+        (image, effective)
+    }
+
+    #[cfg(test)]
+    pub fn apply(&self, image: RgbImage) -> RgbImage {
+        self.apply_with_count(image).0
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Stroke {
-    segments: Vec<(Pos2, Pos2)>,
+    segments: Vec<Segment>,
     radius: f32,
     strength: f32,
 }
@@ -46,18 +64,17 @@ impl Stroke {
     /// A zero-length segment is a single click. Disconnected segments allow
     /// the pointer to leave and re-enter After without painting across the gap.
     pub fn extend(&mut self, from: Pos2, to: Pos2) -> bool {
-        if !from.is_finite() || !to.is_finite() {
+        let Some(segment) = Segment::new(from, to) else {
             return false;
-        }
-        let unit = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        self.segments.push((unit.clamp(from), unit.clamp(to)));
+        };
+        self.segments.push(segment);
         true
     }
 
     pub fn bounds(&self, image: &RgbImage) -> PixelRect {
         let size = vec2(image.width() as f32, image.height() as f32);
         let mut path = Rect::NOTHING;
-        for &(a, b) in &self.segments {
+        for &Segment(a, b) in &self.segments {
             path.extend_with(a);
             path.extend_with(b);
         }
@@ -66,17 +83,19 @@ impl Stroke {
             path.min.to_vec2() * size,
             path.max.to_vec2() * size,
             radius + RIM,
-            image,
+            size,
         )
     }
 
-    pub fn apply(&self, image: &mut RgbImage) {
+    /// Count a stroke only if at least one channel changed after rounding.
+    pub fn apply(&self, image: &mut RgbImage) -> bool {
         let Some(mask) = Mask::new(self, image) else {
-            return;
+            return false;
         };
         let Some(source) = mask.donor(image) else {
-            return;
+            return false;
         };
+        let mut changed = false;
         let correction = boundary_correction(image, &mask.rim, source);
         let area = mask.area;
         for (row, weights) in mask.weights.chunks_exact(area.width as usize).enumerate() {
@@ -93,10 +112,13 @@ impl Stroke {
                 for c in 0..3 {
                     let v = target[c] as f32;
                     let repaired = donor[c] as f32 + offset[c];
-                    target[c] = (v + weight * self.strength * (repaired - v)).round() as u8;
+                    let value = (v + weight * self.strength * (repaired - v)).round() as u8;
+                    changed |= value != target[c];
+                    target[c] = value;
                 }
             }
         }
+        changed
     }
 }
 
@@ -105,19 +127,6 @@ const RIM: f32 = 1.5;
 
 fn shifted(x: u32, y: u32, (dx, dy): (i64, i64)) -> (u32, u32) {
     ((i64::from(x) + dx) as u32, (i64::from(y) + dy) as u32)
-}
-
-fn pixel_bounds(a: Vec2, b: Vec2, padding: f32, image: &RgbImage) -> PixelRect {
-    let min = (a.min(b) - Vec2::splat(padding)).floor();
-    let max = (a.max(b) + Vec2::splat(padding)).ceil();
-    let x = (min.x as u32).min(image.width());
-    let y = (min.y as u32).min(image.height());
-    PixelRect {
-        x,
-        y,
-        width: (max.x as u32).min(image.width()) - x,
-        height: (max.y as u32).min(image.height()) - y,
-    }
 }
 
 struct Mask {
@@ -148,21 +157,12 @@ impl Mask {
         let mut weights = vec![f32::MAX; width * area.height as usize];
         // Sample the closest point on each continuous segment at pixel centers.
         // Taking the minimum distance makes overlaps within one drag paint once.
-        for &(a, b) in &stroke.segments {
-            let a = a.to_vec2() * size;
-            let b = b.to_vec2() * size;
-            let bounds = pixel_bounds(a, b, outer, image);
-            let delta = b - a;
-            let length_sq = delta.length_sq().max(f32::EPSILON);
-            for y in bounds.y..bounds.y + bounds.height {
+        for &segment in &stroke.segments {
+            segment.visit(size, segment.bounds(size, outer), |x, y, distance| {
                 let row = (y - area.y) as usize * width;
-                for x in bounds.x..bounds.x + bounds.width {
-                    let p = vec2(x as f32 + 0.5, y as f32 + 0.5) - a;
-                    let t = (p.dot(delta) / length_sq).clamp(0.0, 1.0);
-                    let d = &mut weights[row + (x - area.x) as usize];
-                    *d = d.min((p - delta * t).length_sq());
-                }
-            }
+                let d = &mut weights[row + (x - area.x) as usize];
+                *d = d.min(distance);
+            });
         }
         let mut rim = Vec::new();
         let mut spans = Vec::with_capacity(area.height as usize);
@@ -305,6 +305,7 @@ fn boundary_correction(
 mod tests {
     use super::*;
     use crate::Edits;
+    use eframe::egui::pos2;
     use image::Rgb;
 
     fn spot(x: u32, y: u32) -> Stroke {

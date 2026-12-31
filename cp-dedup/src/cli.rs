@@ -1,4 +1,4 @@
-//! cp-dedup：把源文件复制到目标目录，重名时先检查大小和 mtime，必要时比较内容。
+//! cp-dedup：重名时默认快速去重，--verified 只复用字节完全相同的文件。
 //!
 //! 源路径来自标准输入（每行一个，边读边处理），标准输入为空时从参数读（最后一个参数是目标目录）。
 //! stdout 输出每个源文件最终落在目标目录里的路径（一行一个），日志/错误走 stderr。
@@ -12,13 +12,27 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tempfile::NamedTempFile;
 
+mod pick;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "cp-dedup",
     version,
-    about = "复制文件，重名时先检查大小和 mtime，必要时比较内容，冲突则加序号保留两份",
-    long_about = "把文件复制到目标目录，重名时去重，不覆盖已有文件。\n\n输入方式：\n  - 管道模式：stdin 每行一个源文件路径（空行忽略），参数只给一个已存在的目标目录，边读边复制；\n  - 参数模式：stdin 是终端或为空时，最后一个参数是目标目录，前面是源文件。\n\n去重规则：同名文件大小和 mtime 都相同就直接跳过（不读内容）。大小相同但 mtime 不同时分块比较内容，字节相同就跳过。大小或内容不同时依次尝试 name_1.ext、name_2.ext…，按同样规则检查。目标目录必须已存在。复制保留源 mtime，先写隐藏临时文件再改名。\n\nstdout 每行输出源文件最终在目标目录中的路径；日志和错误走 stderr。",
-    after_help = "示例：\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup ~/Pictures/picked\n  cp-dedup a.ARW b.ARW ~/Pictures/picked\n  cp-dedup -v a.ARW ~/Pictures/picked\n\n退出码：0 全部成功（含跳过）；1 有源文件处理失败或目标目录不可用；2 参数/用法错误。"
+    about = "复制文件，默认按大小和 mtime 快速去重，冲突则加序号保留两份",
+    long_about = "把文件复制到已存在的目标目录，重名时去重，不覆盖已有文件。
+
+管道模式从 stdin 每行读取一个源路径，忽略空行，默认边读边复制。参数只给目标目录。
+stdin 是终端或为空时，最后一个参数是目标目录，前面是源文件。
+
+默认快速模式在大小和 mtime 都相同时直接跳过，仅元数据匹配也可能漏掉不同内容。
+大小相同但 mtime 不同时分块比较内容。导入原片建议用 --verified，只有字节完全一致才跳过。
+大小不同或比较发现内容不同时依次尝试 name_1.ext、name_2.ext…，按同样规则检查。
+复制保留源 mtime，先写隐藏临时文件再改名。
+Pick 使用 --verified --photo-groups <来源记录目录>，收齐路径后按同目录、小写 stem 分组。
+全组统一编号，来源、成员和字节全部一致才复用。
+
+stdout 每行输出源文件最终在目标目录中的路径。日志和错误走 stderr。",
+    after_help = "示例：\n  arw-focus /Volumes/CAMERA/DCIM | cp-dedup --verified ~/Pictures/picked\n  cp-dedup a.ARW b.ARW ~/Pictures/picked\n  cp-dedup -v a.ARW ~/Pictures/picked\n\n退出码：0 全部成功（含跳过）；1 有源文件处理失败或目标目录不可用；2 参数/用法错误。"
 )]
 pub struct Args {
     /// 源文件（可多个）+ 目标目录；从 stdin 读源路径时只写目标目录
@@ -28,6 +42,14 @@ pub struct Args {
     /// 把复制/改名/跳过细节打印到 stderr
     #[arg(short, long)]
     pub verbose: bool,
+
+    /// 对每个等长候选文件逐字节比较，即使 mtime 相同也要校验
+    #[arg(long)]
+    pub verified: bool,
+
+    /// 收齐 RAW/JPEG 路径后整组编号，在指定目录保存来源记录（需 --verified）
+    #[arg(long, requires = "verified", value_name = "DIR")]
+    pub photo_groups: Option<PathBuf>,
 }
 
 fn numbered_file_name(path: &Path, idx: u32) -> Result<OsString> {
@@ -44,8 +66,11 @@ fn stage_copy(src: &Path, dst: &Path) -> Result<NamedTempFile> {
     let mut input = File::open(src)?;
     let metadata = input.metadata()?;
     let mut tmp = NamedTempFile::new_in(dst.parent().context("目标路径没有目录")?)?;
-    io::copy(&mut input, &mut tmp)
+    let copied = io::copy(&mut input, &mut tmp)
         .with_context(|| format!("复制失败：{} -> {}", src.display(), dst.display()))?;
+    if copied != metadata.len() {
+        bail!("复制期间源文件大小发生变化：{}", src.display());
+    }
     tmp.as_file().set_modified(metadata.modified()?)?;
     tmp.as_file().set_permissions(metadata.permissions())?;
     Ok(tmp)
@@ -86,18 +111,20 @@ fn same_contents(src: &Path, cand: &Path) -> io::Result<bool> {
     }
 }
 
-fn existing_matches(
+enum MatchKind {
+    Metadata,
+    Content,
+}
+
+fn existing_match(
     src: &Path,
     src_meta: &fs::Metadata,
     cand: &Path,
     dst_meta: &fs::Metadata,
     verify_content: bool,
-) -> Result<bool> {
-    if !dst_meta.is_file() {
-        return Ok(false);
-    }
-    if src_meta.len() != dst_meta.len() {
-        return Ok(false);
+) -> Result<Option<MatchKind>> {
+    if !dst_meta.is_file() || src_meta.len() != dst_meta.len() {
+        return Ok(None);
     }
     if !verify_content {
         let src_mtime = src_meta.modified().context("读取源文件修改时间失败")?;
@@ -105,10 +132,11 @@ fn existing_matches(
             .modified()
             .with_context(|| format!("读取修改时间失败：{}", cand.display()))?;
         if src_mtime == dst_mtime {
-            return Ok(true);
+            return Ok(Some(MatchKind::Metadata));
         }
     }
     same_contents(src, cand)
+        .map(|same| same.then_some(MatchKind::Content))
         .with_context(|| format!("比较文件内容失败：{} 和 {}", src.display(), cand.display()))
 }
 
@@ -184,13 +212,13 @@ fn dedup(
             }
             result => result.with_context(|| format!("读取元数据失败：{}", cand.display()))?,
         };
-        if existing_matches(src, &src_meta, &cand, &dst_meta, verify_content)? {
+        if let Some(kind) = existing_match(src, &src_meta, &cand, &dst_meta, verify_content)? {
             if verbose {
-                eprintln!(
-                    "{}: 已存在一致文件，跳过：{}",
-                    src.display(),
-                    cand.display()
-                );
+                let reason = match kind {
+                    MatchKind::Metadata => "仅元数据匹配，未校验内容",
+                    MatchKind::Content => "文件内容一致",
+                };
+                eprintln!("{}: {reason}，跳过：{}", src.display(), cand.display());
             }
             return Ok((cand, CopyOutcome::Skipped));
         }
@@ -198,8 +226,13 @@ fn dedup(
     bail!("没有可用的文件名：{}", src.display())
 }
 
-fn handle_source(src: &Path, dest_dir: &Path, verbose: bool, had_error: &mut bool) {
-    match copy_dedup(src, dest_dir, verbose) {
+fn handle_source(src: &Path, dest_dir: &Path, args: &Args, had_error: &mut bool) {
+    let copy = if args.verified {
+        copy_dedup_verified
+    } else {
+        copy_dedup
+    };
+    match copy(src, dest_dir, args.verbose) {
         Ok((dest, _)) => {
             let mut out = io::stdout().lock();
             if let Err(e) = writeln!(out, "{}", dest.display()).and_then(|_| out.flush()) {
@@ -264,30 +297,31 @@ pub fn run(args: Args) -> Result<u8> {
     }
 
     let mut had_error = false;
+    let mut sources = Vec::new();
+    let mut handle = |src: &Path| {
+        if args.photo_groups.is_some() {
+            sources.push(src.to_owned());
+        } else {
+            handle_source(src, &dest_dir, &args, &mut had_error);
+        }
+    };
     if let Some(first) = first_line {
-        handle_source(Path::new(&first), &dest_dir, args.verbose, &mut had_error);
-        loop {
-            let mut line = String::new();
-            if stdin_lock
-                .read_line(&mut line)
-                .context("读取标准输入失败")?
-                == 0
-            {
-                break;
+        handle(Path::new(&first));
+        for line in stdin_lock.lines() {
+            let line = line.context("读取标准输入失败")?;
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+            if !line.is_empty() {
+                handle(Path::new(line));
             }
-            let line = line.strip_suffix('\n').unwrap_or(&line);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.is_empty() {
-                continue;
-            }
-            handle_source(Path::new(line), &dest_dir, args.verbose, &mut had_error);
         }
     } else {
         for src in &args.paths[..args.paths.len() - 1] {
-            handle_source(src, &dest_dir, args.verbose, &mut had_error);
+            handle(src);
         }
     }
-
+    if let Some(state) = &args.photo_groups {
+        return pick::run(sources, &dest_dir, state, args.verbose);
+    }
     Ok(if had_error { 1 } else { 0 })
 }
 
